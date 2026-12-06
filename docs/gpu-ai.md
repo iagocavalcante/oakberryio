@@ -38,15 +38,15 @@ All commands run on the box (`ssh oak@<oak-lan-ip>`) with sudo.
 
 ### 1. Find the box on the LAN
 
-The box gets its address from DHCP and moved from `<oak-lan-ip>` to
-`<oak-lan-ip>`; `.8` now belongs to a TV. If it moves again:
+The box gets its address from DHCP, and it moved to a new one while it was
+off; its old address went to another device. If it moves again:
 
 ```sh
 nmap -Pn -p 22 --open <lan-subnet>
 ```
 
-Its MAC is `<oak-mac>` (`enp8s0`). A DHCP reservation for that MAC in
-the router stops it moving. tron's ops monitor (`~/bin/tron-ops-monitor`,
+A DHCP reservation in the router for the MAC of its network card (`enp8s0`)
+stops it moving. tron's ops monitor (`~/bin/tron-ops-monitor`,
 `OAK_LAN_IP`) was pointed at the new address.
 
 ### 2. Hardware sensors

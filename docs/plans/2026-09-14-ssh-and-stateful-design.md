@@ -104,7 +104,7 @@ POSTGRES_PASSWORD=...` -> `oak deploy` -> `oak ssh pg` then `psql` -> redeploy
 and confirm data persists. Note the DB is reachable only inside the box's
 network and via `oak ssh`, by design.
 
-## Verification on hardware (<oak-lan-ip>)
+## Verification on hardware (the oak box)
 1. Build oakd/oak/oak-init, install, restart oakd.
 2. `oak ssh hello` -> expect "no shell in image" (scratch), proving the path
    and the graceful error.
