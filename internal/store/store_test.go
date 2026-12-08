@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"errors"
 	"testing"
 )
 
@@ -709,5 +710,105 @@ func TestAllocIPIsScopedPerSubnet(t *testing.T) {
 	}
 	if ipA2 != "10.200.1.3" {
 		t.Fatalf("ipA2 = %q, want 10.200.1.3 (next free in tenant 1's /24)", ipA2)
+	}
+}
+
+func TestAppDomainsAddListRemove(t *testing.T) {
+	s := openTemp(t)
+	for _, app := range []string{"a", "b"} {
+		if err := s.UpsertApp(app, "{}"); err != nil {
+			t.Fatalf("upsert %s: %v", app, err)
+		}
+	}
+	if err := s.AddAppDomain("a", "x.com"); err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	got, err := s.AppDomains("a")
+	if err != nil || len(got) != 1 || got[0] != "x.com" {
+		t.Fatalf("AppDomains(a) = %v, %v; want [x.com]", got, err)
+	}
+	if got, err := s.AppDomains("b"); err != nil || len(got) != 0 {
+		t.Fatalf("AppDomains(b) = %v, %v; want empty", got, err)
+	}
+	if ok, err := s.RemoveAppDomain("a", "x.com"); err != nil || !ok {
+		t.Fatalf("first remove = %v, %v; want true", ok, err)
+	}
+	if ok, err := s.RemoveAppDomain("a", "x.com"); err != nil || ok {
+		t.Fatalf("second remove = %v, %v; want false", ok, err)
+	}
+	if got, _ := s.AppDomains("a"); len(got) != 0 {
+		t.Fatalf("AppDomains after remove = %v; want empty", got)
+	}
+}
+
+func TestAddAppDomainRejectsHostnameOfAnotherApp(t *testing.T) {
+	s := openTemp(t)
+	for _, app := range []string{"a", "b"} {
+		if err := s.UpsertApp(app, "{}"); err != nil {
+			t.Fatalf("upsert %s: %v", app, err)
+		}
+	}
+	if err := s.AddAppDomain("a", "x.com"); err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	if err := s.AddAppDomain("b", "x.com"); !errors.Is(err, ErrDomainTaken) {
+		t.Fatalf("add to other app = %v; want ErrDomainTaken", err)
+	}
+	if err := s.AddAppDomain("a", "x.com"); !errors.Is(err, ErrDomainTaken) {
+		t.Fatalf("re-add to same app = %v; want ErrDomainTaken", err)
+	}
+}
+
+func TestAllAppDomains(t *testing.T) {
+	s := openTemp(t)
+	for _, app := range []string{"a", "b"} {
+		if err := s.UpsertApp(app, "{}"); err != nil {
+			t.Fatalf("upsert %s: %v", app, err)
+		}
+	}
+	_ = s.AddAppDomain("a", "x.com")
+	_ = s.AddAppDomain("b", "y.com")
+	got, err := s.AllAppDomains()
+	if err != nil {
+		t.Fatalf("all: %v", err)
+	}
+	if len(got) != 2 || got["x.com"] != "a" || got["y.com"] != "b" {
+		t.Fatalf("AllAppDomains = %v", got)
+	}
+}
+
+func TestDeleteDomainsForApp(t *testing.T) {
+	s := openTemp(t)
+	for _, app := range []string{"a", "b"} {
+		if err := s.UpsertApp(app, "{}"); err != nil {
+			t.Fatalf("upsert %s: %v", app, err)
+		}
+	}
+	_ = s.AddAppDomain("a", "x.com")
+	_ = s.AddAppDomain("b", "y.com")
+	if err := s.DeleteDomainsForApp("a"); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	got, _ := s.AllAppDomains()
+	if len(got) != 1 || got["y.com"] != "b" {
+		t.Fatalf("after delete = %v; want only y.com", got)
+	}
+}
+
+func TestAddAppDomainRequiresApp(t *testing.T) {
+	s := openTemp(t)
+	err := s.AddAppDomain("ghost", "x.com")
+	if err == nil {
+		t.Fatal("add to missing app succeeded; want foreign key error")
+	}
+	if errors.Is(err, ErrDomainTaken) {
+		t.Fatalf("missing app reported as ErrDomainTaken: %v", err)
+	}
+}
+
+func TestAppConfigMissingIsErrAppNotFound(t *testing.T) {
+	s := openTemp(t)
+	if _, err := s.AppConfig("missing"); !errors.Is(err, ErrAppNotFound) {
+		t.Fatalf("AppConfig(missing) = %v; want ErrAppNotFound", err)
 	}
 }

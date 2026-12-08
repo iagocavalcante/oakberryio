@@ -186,3 +186,78 @@ have to, in that domain's own DNS/Cloudflare zone:
 2. Make sure that zone has TLS coverage for the hostname (e.g. a Cloudflare
    Universal SSL certificate, or your own) -- `oakd` only adds the ingress
    rule, it doesn't provision certificates outside `OAK_DOMAIN`'s zone.
+
+You can also add and remove custom domains from the control panel, and have
+oak create the DNS record for you; see [Domains and DNS from the
+panel](#domains-and-dns-from-the-panel). Domains listed in `oak.toml` can only
+be changed by editing `oak.toml` and redeploying.
+
+## Domains and DNS from the panel
+
+A panel admin can see every URL an app serves, add and remove domains, and
+have `oakd` create the Cloudflare DNS record. Domains added this way are
+stored separately from `oak.toml`, so a deploy never removes them. Deploys
+never touch DNS.
+
+DNS management is optional. Without it, adding a domain still routes it
+through the tunnel and the panel shows the record to create by hand.
+
+### 1. Create a Cloudflare API token
+
+In the Cloudflare dashboard, create an API token with exactly two
+permissions: **Zone / Zone / Read** and **Zone / DNS / Edit**. Scope it to
+the zones you will use for custom domains (a token scoped to specific zones
+only sees those zones).
+
+### 2. Save it on the box and point `oakd` at it
+
+```sh
+install -m 0600 /dev/null /etc/oak/cloudflare.token
+printf '%s\n' '<token>' > /etc/oak/cloudflare.token
+```
+
+Then add the key to `/etc/oak/oakd.toml`:
+
+```toml
+cloudflare_token_file = "/etc/oak/cloudflare.token"
+```
+
+Restart `oakd` to pick it up. **Restarting `oakd` reboots every microVM**, so
+do it in a quiet moment. If the file is missing or empty, `oakd` logs a
+warning naming the file and runs with DNS management off. The token is never
+logged or returned by the API.
+
+### What each DNS status means
+
+| Status | Meaning |
+|---|---|
+| `ok` | A CNAME pointing at this box's tunnel exists. |
+| `wildcard` | The hostname is under `OAK_DOMAIN`; the wildcard record covers it, no record is needed (every default hostname). |
+| `missing` | No record exists. The panel offers **Create record**. |
+| `elsewhere` | A record exists but points somewhere other than this box; the panel shows where. **Point to oak** takes it over, after a confirmation, because live traffic moves. |
+| `no_zone` | The hostname's zone is not in the Cloudflare account the token sees. Create the record by hand. |
+| `unknown` | DNS management is off, or the Cloudflare call failed; the detail says which, and includes the record to create by hand. |
+
+### Safety rules
+
+- `oakd` never replaces an existing DNS record unless you explicitly ask
+  (**Point to oak**, which sends `replace: true`).
+- `oakd` only deletes a record when removing a panel domain, and only if the
+  record carries the comment `managed-by: oakberryio` **and** points at this
+  box's tunnel. Records you made by hand are left in place.
+- Destroying an app removes its panel domains and routes but leaves its DNS
+  records.
+- These hostnames are refused: `oakberryio.<OAK_DOMAIN>`, any static route
+  hostname, another app's default hostname, and any hostname another app
+  already serves.
+
+### API
+
+All behind the bearer token, like the rest of the API:
+
+```
+GET    /apps/{name}/domains
+POST   /apps/{name}/domains                      {"hostname": "..."}
+DELETE /apps/{name}/domains/{hostname}
+POST   /apps/{name}/domains/{hostname}/dns       {"replace": false}
+```

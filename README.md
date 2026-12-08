@@ -22,6 +22,9 @@ oak ssh myapp       # shell into the running microVM
   before traffic cuts over.
 - **Cloudflare Tunnel ingress** — no ports open to the internet; every app gets
   `‹app›.‹your-domain›` plus any custom domains you list.
+- **Custom domains and DNS from the panel**: add a domain to an app and `oakd`
+  routes it and creates the Cloudflare record, without ever replacing one you
+  already have (see [docs/host.md](docs/host.md)).
 - **Internal DNS**: apps reach each other at `‹app›.internal`.
 - **Persistent volumes** for stateful apps (e.g. Postgres).
 - **`oak ssh`** into any running microVM over vsock.

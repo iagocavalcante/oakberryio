@@ -6,14 +6,24 @@ import (
 	"database/sql"
 	_ "embed"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 //go:embed schema.sql
 var schemaSQL string
+
+// ErrAppNotFound is returned (wrapped) by AppConfig when the app has no row,
+// so callers can tell "no such app" from a database failure with errors.Is.
+var ErrAppNotFound = errors.New("app not found")
+
+// ErrDomainTaken is returned by AddAppDomain when the hostname is already
+// recorded for any app (hostname is the table's primary key).
+var ErrDomainTaken = errors.New("domain already taken")
 
 // Store is the daemon's single SQLite-backed state store.
 type Store struct {
@@ -129,7 +139,7 @@ func (s *Store) AppConfig(name string) (string, error) {
 	err := s.db.QueryRow(`SELECT config FROM apps WHERE name = ?`, name).Scan(&config)
 	if err != nil {
 		if err == sql.ErrNoRows {
-			return "", fmt.Errorf("app config for %s: not found", name)
+			return "", fmt.Errorf("app config for %s: %w", name, ErrAppNotFound)
 		}
 		return "", fmt.Errorf("app config for %s: %w", name, err)
 	}
@@ -706,4 +716,90 @@ func (s *Store) Volumes(app string) ([]Volume, error) {
 		return nil, fmt.Errorf("iterate volumes: %w", err)
 	}
 	return volumes, nil
+}
+
+// AddAppDomain records hostname as a panel-added domain of app. It returns
+// ErrDomainTaken if the hostname is already recorded, for any app (including
+// this one): callers check ownership first to give a more precise message.
+// The app must exist (foreign key).
+func (s *Store) AddAppDomain(app, hostname string) error {
+	_, err := s.db.Exec(`INSERT INTO app_domains(hostname, app) VALUES (?, ?)`, hostname, app)
+	if err != nil {
+		// hostname is the primary key, so a duplicate surfaces as the
+		// extended code SQLITE_CONSTRAINT_PRIMARYKEY.
+		var se *sqlite.Error
+		if errors.As(err, &se) && se.Code() == sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY {
+			return fmt.Errorf("add domain %s to %s: %w", hostname, app, ErrDomainTaken)
+		}
+		return fmt.Errorf("add domain %s to %s: %w", hostname, app, err)
+	}
+	return nil
+}
+
+// RemoveAppDomain deletes the panel-added domain and reports whether a row
+// existed for that app and hostname.
+func (s *Store) RemoveAppDomain(app, hostname string) (bool, error) {
+	res, err := s.db.Exec(`DELETE FROM app_domains WHERE app = ? AND hostname = ?`, app, hostname)
+	if err != nil {
+		return false, fmt.Errorf("remove domain %s from %s: %w", hostname, app, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("remove domain %s from %s: %w", hostname, app, err)
+	}
+	return n > 0, nil
+}
+
+// AppDomains lists app's panel-added domains, sorted by hostname.
+func (s *Store) AppDomains(app string) ([]string, error) {
+	rows, err := s.db.Query(`SELECT hostname FROM app_domains WHERE app = ? ORDER BY hostname`, app)
+	if err != nil {
+		return nil, fmt.Errorf("domains for app %s: %w", app, err)
+	}
+	defer rows.Close()
+
+	var hosts []string
+	for rows.Next() {
+		var h string
+		if err := rows.Scan(&h); err != nil {
+			return nil, fmt.Errorf("scan domain: %w", err)
+		}
+		hosts = append(hosts, h)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate domains: %w", err)
+	}
+	return hosts, nil
+}
+
+// AllAppDomains maps every panel-added hostname to the app that owns it.
+func (s *Store) AllAppDomains() (map[string]string, error) {
+	rows, err := s.db.Query(`SELECT hostname, app FROM app_domains`)
+	if err != nil {
+		return nil, fmt.Errorf("list app domains: %w", err)
+	}
+	defer rows.Close()
+
+	out := map[string]string{}
+	for rows.Next() {
+		var h, app string
+		if err := rows.Scan(&h, &app); err != nil {
+			return nil, fmt.Errorf("scan domain: %w", err)
+		}
+		out[h] = app
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate domains: %w", err)
+	}
+	return out, nil
+}
+
+// DeleteDomainsForApp removes every panel-added domain of app. Callers must
+// run it before DeleteApp (foreign key on apps.name). DNS records are not
+// touched.
+func (s *Store) DeleteDomainsForApp(app string) error {
+	if _, err := s.db.Exec(`DELETE FROM app_domains WHERE app = ?`, app); err != nil {
+		return fmt.Errorf("delete domains for %s: %w", app, err)
+	}
+	return nil
 }
