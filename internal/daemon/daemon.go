@@ -9,12 +9,14 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
 	"filippo.io/age"
 
 	"github.com/iagocavalcante/oakberryio/internal/appconfig"
+	"github.com/iagocavalcante/oakberryio/internal/cfdns"
 	"github.com/iagocavalcante/oakberryio/internal/metrics"
 	"github.com/iagocavalcante/oakberryio/internal/mmds"
 	"github.com/iagocavalcante/oakberryio/internal/secrets"
@@ -80,6 +82,12 @@ type Config struct {
 	StaticRoutes []StaticRoute `toml:"static_routes"`
 	KeyFile      string        `toml:"key_file"`
 	Socket       string        `toml:"socket"`
+
+	// CloudflareTokenFile is a root-only file holding a Cloudflare API token
+	// with Zone:Read and DNS:Edit, used to manage DNS records for app
+	// domains. Empty disables DNS management; everything else still works.
+	// See docs/host.md.
+	CloudflareTokenFile string `toml:"cloudflare_token_file"`
 
 	// LogDir and APIToken are new fields for Task 8; see docs/host.md.
 	LogDir   string `toml:"log_dir"`
@@ -190,6 +198,8 @@ func New(ctx context.Context, cfg Config) (*Daemon, error) {
 		StaticRoutes: staticRoutes,
 	}
 
+	deployer.DNS = loadDNSClient(cfg.CloudflareTokenFile)
+
 	if err := os.MkdirAll(deployer.socketDir(), 0755); err != nil {
 		_ = st.Close()
 		return nil, fmt.Errorf("mkdir socket dir %s: %w", deployer.socketDir(), err)
@@ -214,6 +224,27 @@ func New(ctx context.Context, cfg Config) (*Daemon, error) {
 	deployer.EnsureBridge = d.ensureBridge
 
 	return d, nil
+}
+
+// loadDNSClient builds the Cloudflare client from the token file, or returns
+// nil (DNS management off) when none is configured. An unreadable or empty
+// file is a warning, not a startup failure: oakd must keep serving apps. The
+// log names the file, never the token.
+func loadDNSClient(tokenFile string) DNSClient {
+	if tokenFile == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(tokenFile)
+	if err != nil {
+		log.Printf("oakd: cloudflare_token_file %s: %v; DNS management is off", tokenFile, err)
+		return nil
+	}
+	token := strings.TrimSpace(string(raw))
+	if token == "" {
+		log.Printf("oakd: cloudflare_token_file %s is empty; DNS management is off", tokenFile)
+		return nil
+	}
+	return &cfdns.Client{Token: token}
 }
 
 // Reconcile re-starts every machine the store thinks is running. A daemon
