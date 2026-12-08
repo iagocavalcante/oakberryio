@@ -147,6 +147,11 @@ type Deployer struct {
 	TunnelCreds  string // cloudflared credentials-file path; defaults per credsFile()
 	APIPort      int
 
+	// DNS manages Cloudflare records for custom domains; nil means DNS
+	// management is off (no token configured) and DNS statuses are reported
+	// as "unknown" with manual instructions.
+	DNS DNSClient
+
 	// StaticRoutes are extra ingress rules applyTunnel appends verbatim
 	// after the per-app machine routes and before the oakberryio.<domain> API
 	// route -- see Config.StaticRoutes in daemon.go.
@@ -684,6 +689,12 @@ func (d *Deployer) Destroy(ctx context.Context, app string) error {
 	if err := d.Store.DeleteVolumesForApp(app); err != nil {
 		return err
 	}
+	// Panel-added domains go with the app (foreign key on apps.name). Their
+	// DNS records are deliberately left alone: oak never deletes DNS on a
+	// destroy, only on an explicit domain removal.
+	if err := d.Store.DeleteDomainsForApp(app); err != nil {
+		return err
+	}
 	if err := d.Store.DeleteApp(app); err != nil {
 		return err
 	}
@@ -971,6 +982,11 @@ func (d *Deployer) applyTunnel(ctx context.Context) error {
 	}
 
 	routes := make([]tunnel.Route, 0, len(machines)+1)
+	// Panel-added domains per app, loaded once per app (an app may have
+	// several running machines during a deploy), and the hostnames already
+	// routed so a panel domain isn't emitted once per machine.
+	panelDomains := map[string][]string{}
+	routedPanel := map[string]bool{}
 	for _, m := range machines {
 		cfg, err := d.appConfig(m.App)
 		if err != nil {
@@ -985,6 +1001,24 @@ func (d *Deployer) applyTunnel(ctx context.Context) error {
 			Service:  service,
 		})
 		for _, domain := range cfg.Domains {
+			routes = append(routes, tunnel.Route{
+				Hostname: domain,
+				Service:  service,
+			})
+		}
+		hosts, loaded := panelDomains[m.App]
+		if !loaded {
+			hosts, err = d.Store.AppDomains(m.App)
+			if err != nil {
+				return fmt.Errorf("panel domains for %s: %w", m.App, err)
+			}
+			panelDomains[m.App] = hosts
+		}
+		for _, domain := range hosts {
+			if routedPanel[domain] {
+				continue
+			}
+			routedPanel[domain] = true
 			routes = append(routes, tunnel.Route{
 				Hostname: domain,
 				Service:  service,
