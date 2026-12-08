@@ -2,12 +2,15 @@ package daemon
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/iagocavalcante/oakberryio/internal/cfdns"
 	"github.com/iagocavalcante/oakberryio/internal/metrics"
+	"github.com/iagocavalcante/oakberryio/internal/tunnel"
 )
 
 // TestAPIRejectsInvalidAppName covers HIGH #10: every handler reading
@@ -239,7 +242,7 @@ func TestHandleAppsDetailReturnsOwners(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d; body: %s", w.Code, http.StatusOK, w.Body.String())
 	}
-	if want := `[{"name":"a","owner":"alice"},{"name":"b","owner":""}]` + "\n"; w.Body.String() != want {
+	if want := `[{"name":"a","owner":"alice","url":"","domain_count":0},{"name":"b","owner":"","url":"","domain_count":0}]` + "\n"; w.Body.String() != want {
 		t.Fatalf("body = %q, want %q", w.Body.String(), want)
 	}
 }
@@ -275,5 +278,168 @@ func TestHandleDeployRecordsOwnerOnCreateNotOnRedeploy(t *testing.T) {
 	deploy(`{"image":"img:2","owner":"bob"}`)
 	if owner, err := d.Store.AppOwner("hello"); err != nil || owner != "alice" {
 		t.Fatalf("owner after redeploy = %q, err %v, want unchanged alice", owner, err)
+	}
+}
+
+// domainsAPI returns the API over domainsDeployer's fixture (apps "hello"
+// and "other", DNS fake with zone foo.com).
+func domainsAPI(t *testing.T) (http.Handler, *Deployer, *fakeDNS) {
+	t.Helper()
+	d, dns, _ := domainsDeployer(t, "foo.com", "misesnag.app")
+	return (&API{Deployer: d, Store: d.Store}).Mux(), d, dns
+}
+
+func call(h http.Handler, method, path, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	return w
+}
+
+func TestDomainEndpointStatuses(t *testing.T) {
+	h, d, dns := domainsAPI(t)
+	d.StaticRoutes = []tunnel.Route{{Hostname: "panel.example.com", Service: "http://127.0.0.1:1"}}
+	dns.records["elsewhere.foo.com"] = &cfdns.Record{ID: "rx", Type: "A", Name: "elsewhere.foo.com", Content: "1.2.3.4"}
+	_ = d.Store.AddAppDomain("hello", "elsewhere.foo.com")
+
+	cases := []struct {
+		name         string
+		method, path string
+		body         string
+		want         int
+	}{
+		{"list bad app name", "GET", "/apps/BadName/domains", "", 400},
+		{"list unknown app", "GET", "/apps/ghost/domains", "", 404},
+		{"list ok", "GET", "/apps/hello/domains", "", 200},
+		{"add bad name", "POST", "/apps/BadName/domains", `{"hostname":"foo.com"}`, 400},
+		{"add bad json", "POST", "/apps/hello/domains", `{`, 400},
+		{"add invalid hostname", "POST", "/apps/hello/domains", `{"hostname":"nope"}`, 400},
+		{"add unknown app", "POST", "/apps/ghost/domains", `{"hostname":"foo.com"}`, 404},
+		{"add reserved", "POST", "/apps/hello/domains", `{"hostname":"oakberryio.example.com"}`, 409},
+		{"add reserved static", "POST", "/apps/hello/domains", `{"hostname":"panel.example.com"}`, 409},
+		{"add served by other app", "POST", "/apps/hello/domains", `{"hostname":"other.com"}`, 409},
+		{"add ok", "POST", "/apps/hello/domains", `{"hostname":"foo.com"}`, 201},
+		{"delete bad name", "DELETE", "/apps/BadName/domains/foo.com", "", 400},
+		{"delete unknown host", "DELETE", "/apps/hello/domains/nope.com", "", 404},
+		{"delete unknown app", "DELETE", "/apps/ghost/domains/foo.com", "", 404},
+		{"delete oak.toml host", "DELETE", "/apps/hello/domains/misesnag.app", "", 409},
+		{"delete default host", "DELETE", "/apps/hello/domains/hello.example.com", "", 409},
+		{"delete ok", "DELETE", "/apps/hello/domains/foo.com", "", 200},
+		{"dns bad name", "POST", "/apps/BadName/domains/foo.com/dns", `{"replace":false}`, 400},
+		{"dns bad json", "POST", "/apps/hello/domains/misesnag.app/dns", `nope`, 400},
+		{"dns unknown host", "POST", "/apps/hello/domains/nope.com/dns", `{"replace":false}`, 404},
+		{"dns default host", "POST", "/apps/hello/domains/hello.example.com/dns", `{"replace":false}`, 409},
+		{"dns elsewhere without replace", "POST", "/apps/hello/domains/elsewhere.foo.com/dns", `{"replace":false}`, 409},
+		{"dns elsewhere with replace", "POST", "/apps/hello/domains/elsewhere.foo.com/dns", `{"replace":true}`, 200},
+		{"dns create", "POST", "/apps/hello/domains/misesnag.app/dns", `{"replace":false}`, 200},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			w := call(h, c.method, c.path, c.body)
+			if w.Code != c.want {
+				t.Fatalf("status = %d, want %d; body: %s", w.Code, c.want, w.Body.String())
+			}
+		})
+	}
+}
+
+func TestDomainEndpointDNSOffIs503(t *testing.T) {
+	h, d, _ := domainsAPI(t)
+	d.DNS = nil
+	if w := call(h, "POST", "/apps/hello/domains/misesnag.app/dns", `{"replace":false}`); w.Code != 503 {
+		t.Fatalf("status = %d, want 503; body: %s", w.Code, w.Body.String())
+	}
+	d.DNS = newFakeDNS()
+	d.TunnelID = ""
+	if w := call(h, "POST", "/apps/hello/domains/misesnag.app/dns", `{"replace":false}`); w.Code != 503 {
+		t.Fatalf("tunnel unset: status = %d, want 503; body: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestDomainEndpointBodies(t *testing.T) {
+	h, d, dns := domainsAPI(t)
+	_ = d.Store.AddAppDomain("hello", "foo.com")
+	dns.put("misesnag.app", tunnelTarget, cfdns.ManagedComment, "r1")
+
+	w := call(h, "GET", "/apps/hello/domains", "")
+	var list []DomainInfo
+	if err := json.Unmarshal(w.Body.Bytes(), &list); err != nil {
+		t.Fatalf("decode list: %v; body %s", err, w.Body.String())
+	}
+	if len(list) != 3 || list[0].Source != "default" || list[1].DNS.Status != "ok" || list[2].DNS.Status != "missing" {
+		t.Fatalf("list = %+v", list)
+	}
+	if ct := w.Header().Get("Content-Type"); ct != "application/json" {
+		t.Fatalf("content-type = %q", ct)
+	}
+
+	w = call(h, "POST", "/apps/hello/domains", `{"hostname":"x.example.com"}`)
+	var added DomainInfo
+	if w.Code != 201 || json.Unmarshal(w.Body.Bytes(), &added) != nil || added.Hostname != "x.example.com" || added.Source != "panel" {
+		t.Fatalf("add: %d %s", w.Code, w.Body.String())
+	}
+
+	// The wire shape the panel is built against.
+	w = call(h, "DELETE", "/apps/hello/domains/foo.com", "")
+	var raw map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("decode delete: %v", err)
+	}
+	for _, k := range []string{"hostname", "url", "source", "dns"} {
+		if _, ok := raw[k]; !ok {
+			t.Fatalf("delete body lacks %q: %s", k, w.Body.String())
+		}
+	}
+	dnsObj := raw["dns"].(map[string]any)
+	if _, ok := dnsObj["status"]; !ok {
+		t.Fatalf("dns lacks status: %s", w.Body.String())
+	}
+	if _, ok := dnsObj["managed"]; !ok {
+		t.Fatalf("dns lacks managed: %s", w.Body.String())
+	}
+}
+
+func TestPointDNSCloudflareFailureIs500(t *testing.T) {
+	h, _, dns := domainsAPI(t)
+	dns.zoneErr = errors.New("cloudflare says no")
+	w := call(h, "POST", "/apps/hello/domains/misesnag.app/dns", `{"replace":false}`)
+	if w.Code != 500 || !strings.Contains(w.Body.String(), "cloudflare says no") {
+		t.Fatalf("status = %d, body %s", w.Code, w.Body.String())
+	}
+}
+
+func TestAppsDetailIncludesURLAndDomainCount(t *testing.T) {
+	h, d, _ := domainsAPI(t)
+	_ = d.Store.AddAppDomain("hello", "foo.com")
+	_ = d.Store.AddAppDomain("hello", "bar.io")
+
+	w := call(h, "GET", "/apps?detail=1", "")
+	var apps []struct {
+		Name        string `json:"name"`
+		Owner       string `json:"owner"`
+		URL         string `json:"url"`
+		DomainCount int    `json:"domain_count"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &apps); err != nil {
+		t.Fatalf("decode: %v; body %s", err, w.Body.String())
+	}
+	got := map[string]int{}
+	urls := map[string]string{}
+	for _, a := range apps {
+		got[a.Name] = a.DomainCount
+		urls[a.Name] = a.URL
+	}
+	// hello: misesnag.app (oak.toml) + foo.com + bar.io (panel).
+	if got["hello"] != 3 || got["other"] != 1 {
+		t.Fatalf("domain counts = %v", got)
+	}
+	if urls["hello"] != "https://hello.example.com" {
+		t.Fatalf("url = %q", urls["hello"])
+	}
+
+	// Plain list is unchanged: the CLI depends on it.
+	w = call(h, "GET", "/apps", "")
+	if want := `["hello","other"]` + "\n"; w.Body.String() != want {
+		t.Fatalf("plain /apps = %q, want %q", w.Body.String(), want)
 	}
 }

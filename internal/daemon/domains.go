@@ -121,6 +121,20 @@ func (d *Deployer) appHostnames(app string) ([]DomainInfo, error) {
 	return out, nil
 }
 
+// customDomainCount is how many custom domains app serves: its oak.toml
+// domains plus its panel-added ones (the default hostname is not counted).
+func (d *Deployer) customDomainCount(app string) (int, error) {
+	cfg, err := d.appConfig(app)
+	if err != nil {
+		return 0, err
+	}
+	panel, err := d.Store.AppDomains(app)
+	if err != nil {
+		return 0, err
+	}
+	return len(cfg.Domains) + len(panel), nil
+}
+
 // findHostname returns app's entry for host (already lowercased).
 func findHostname(hosts []DomainInfo, host string) (DomainInfo, bool) {
 	for _, h := range hosts {

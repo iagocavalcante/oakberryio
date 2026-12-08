@@ -4,6 +4,7 @@ import (
 	"crypto/subtle"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -61,6 +62,10 @@ func (a *API) Mux() *http.ServeMux {
 	mux.HandleFunc("DELETE /apps/{name}/secrets", a.handleUnsetSecrets)
 	mux.HandleFunc("POST /apps/{name}/volumes", a.handleCreateVolume)
 	mux.HandleFunc("POST /apps/{name}/ssh", a.handleSSH)
+	mux.HandleFunc("GET /apps/{name}/domains", a.handleListDomains)
+	mux.HandleFunc("POST /apps/{name}/domains", a.handleAddDomain)
+	mux.HandleFunc("DELETE /apps/{name}/domains/{hostname}", a.handleRemoveDomain)
+	mux.HandleFunc("POST /apps/{name}/domains/{hostname}/dns", a.handlePointDNS)
 	mux.HandleFunc("GET /apps", a.handleApps)
 	mux.HandleFunc("GET /metrics", a.handleMetrics)
 	mux.HandleFunc("GET /dashboard", a.handleDashboard)
@@ -662,8 +667,20 @@ func (a *API) handleApps(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		out := make([]appDetail, 0, len(apps))
+		for _, app := range apps {
+			detail := appDetail{AppInfo: app}
+			if a.Deployer.Domain != "" {
+				detail.URL = "https://" + a.Deployer.defaultHostname(app.Name)
+			}
+			if detail.DomainCount, err = a.Deployer.customDomainCount(app.Name); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			out = append(out, detail)
+		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(apps)
+		_ = json.NewEncoder(w).Encode(out)
 		return
 	}
 
@@ -732,4 +749,110 @@ func (a *API) handleMetrics(w http.ResponseWriter, r *http.Request) {
 func (a *API) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write(dashboardHTML)
+}
+
+// appDetail is one entry of GET /apps?detail=1: the store's name/owner plus
+// the app's default URL ("" when the box has no domain) and how many custom
+// domains it serves (oak.toml plus panel). A separate type keeps store.AppInfo
+// free of daemon concerns; the plain /apps list is unchanged for the CLI.
+type appDetail struct {
+	store.AppInfo
+	URL         string `json:"url"`
+	DomainCount int    `json:"domain_count"`
+}
+
+// domainErrorStatus maps the domain operations' sentinel errors to the HTTP
+// status the API contract documents; anything else is a 500.
+func domainErrorStatus(err error) int {
+	switch {
+	case errors.Is(err, ErrInvalidHostname):
+		return http.StatusBadRequest
+	case errors.Is(err, ErrAppNotFound), errors.Is(err, ErrDomainNotFound):
+		return http.StatusNotFound
+	case errors.Is(err, ErrHostnameReserved), errors.Is(err, ErrHostnameTaken),
+		errors.Is(err, ErrNotPanelDomain), errors.Is(err, ErrRecordElsewhere):
+		return http.StatusConflict
+	case errors.Is(err, ErrDNSDisabled):
+		return http.StatusServiceUnavailable
+	default:
+		return http.StatusInternalServerError
+	}
+}
+
+// validAppName reads {name} from the URL and writes a 400 if it is not a
+// valid app name, returning ok=false so the handler stops.
+func validAppName(w http.ResponseWriter, r *http.Request) (string, bool) {
+	name := r.PathValue("name")
+	if !appconfig.ValidName(name) {
+		http.Error(w, fmt.Sprintf("invalid app name %q", name), http.StatusBadRequest)
+		return "", false
+	}
+	return name, true
+}
+
+// writeDomain replies with info as JSON at status, or the error mapped by
+// domainErrorStatus as plain text like the rest of the API.
+func writeDomain(w http.ResponseWriter, status int, info DomainInfo, err error) {
+	if err != nil {
+		http.Error(w, err.Error(), domainErrorStatus(err))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(info)
+}
+
+func (a *API) handleListDomains(w http.ResponseWriter, r *http.Request) {
+	name, ok := validAppName(w, r)
+	if !ok {
+		return
+	}
+	domains, err := a.Deployer.ListDomains(r.Context(), name)
+	if err != nil {
+		http.Error(w, err.Error(), domainErrorStatus(err))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(domains)
+}
+
+func (a *API) handleAddDomain(w http.ResponseWriter, r *http.Request) {
+	name, ok := validAppName(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Hostname string `json:"hostname"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, fmt.Sprintf("decode body: %v", err), http.StatusBadRequest)
+		return
+	}
+	info, err := a.Deployer.AddDomain(r.Context(), name, body.Hostname)
+	writeDomain(w, http.StatusCreated, info, err)
+}
+
+func (a *API) handleRemoveDomain(w http.ResponseWriter, r *http.Request) {
+	name, ok := validAppName(w, r)
+	if !ok {
+		return
+	}
+	info, err := a.Deployer.RemoveDomain(r.Context(), name, r.PathValue("hostname"))
+	writeDomain(w, http.StatusOK, info, err)
+}
+
+func (a *API) handlePointDNS(w http.ResponseWriter, r *http.Request) {
+	name, ok := validAppName(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Replace bool `json:"replace"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, fmt.Sprintf("decode body: %v", err), http.StatusBadRequest)
+		return
+	}
+	info, err := a.Deployer.PointDNS(r.Context(), name, r.PathValue("hostname"), body.Replace)
+	writeDomain(w, http.StatusOK, info, err)
 }
