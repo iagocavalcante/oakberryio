@@ -21,3 +21,6 @@ CREATE TABLE IF NOT EXISTS secrets (
 CREATE TABLE IF NOT EXISTS tenant_subnets (
   owner TEXT PRIMARY KEY, idx INTEGER NOT NULL UNIQUE);
 INSERT OR IGNORE INTO tenant_subnets(owner, idx) VALUES ('', 0);
+CREATE TABLE IF NOT EXISTS app_domains (
+  hostname TEXT PRIMARY KEY, app TEXT NOT NULL REFERENCES apps(name),
+  created_at TEXT NOT NULL DEFAULT (datetime('now')));
