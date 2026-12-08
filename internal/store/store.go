@@ -9,9 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"strings"
 
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 //go:embed schema.sql
@@ -725,9 +725,10 @@ func (s *Store) Volumes(app string) ([]Volume, error) {
 func (s *Store) AddAppDomain(app, hostname string) error {
 	_, err := s.db.Exec(`INSERT INTO app_domains(hostname, app) VALUES (?, ?)`, hostname, app)
 	if err != nil {
-		// modernc sqlite exposes no exported constraint code; the message is
-		// the stable discriminator. Only the primary key can collide here.
-		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+		// hostname is the primary key, so a duplicate surfaces as the
+		// extended code SQLITE_CONSTRAINT_PRIMARYKEY.
+		var se *sqlite.Error
+		if errors.As(err, &se) && se.Code() == sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY {
 			return fmt.Errorf("add domain %s to %s: %w", hostname, app, ErrDomainTaken)
 		}
 		return fmt.Errorf("add domain %s to %s: %w", hostname, app, err)

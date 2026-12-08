@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -673,9 +674,11 @@ func (a *API) handleApps(w http.ResponseWriter, r *http.Request) {
 			if a.Deployer.Domain != "" {
 				detail.URL = "https://" + a.Deployer.defaultHostname(app.Name)
 			}
+			// One app's unreadable config must not break the whole list (it
+			// never could before domain_count existed): report 0 and log it.
 			if detail.DomainCount, err = a.Deployer.customDomainCount(app.Name); err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return
+				log.Printf("oakd: domain count for %s: %v", app.Name, err)
+				detail.DomainCount = 0
 			}
 			out = append(out, detail)
 		}

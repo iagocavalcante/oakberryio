@@ -443,3 +443,33 @@ func TestAppsDetailIncludesURLAndDomainCount(t *testing.T) {
 		t.Fatalf("plain /apps = %q, want %q", w.Body.String(), want)
 	}
 }
+
+// TestAppsDetailSurvivesUnreadableConfig: domain_count needs each app's
+// parsed config, but one bad row must not fail the whole listing (it
+// couldn't before domain_count existed). The app is listed with a count of 0.
+func TestAppsDetailSurvivesUnreadableConfig(t *testing.T) {
+	d := testDeployer(t, &fakeRuntime{}, &fakeChecker{healthy: true})
+	d.Domain = "example.com"
+	api := &API{Deployer: d, Store: d.Store}
+	if err := d.Store.UpsertApp("broken", "not json"); err != nil {
+		t.Fatalf("upsert app: %v", err)
+	}
+
+	w := httptest.NewRecorder()
+	api.Mux().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/apps?detail=1", nil))
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body: %s", w.Code, w.Body.String())
+	}
+	var got []struct {
+		Name        string `json:"name"`
+		URL         string `json:"url"`
+		DomainCount int    `json:"domain_count"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(got) != 1 || got[0].Name != "broken" || got[0].URL != "https://broken.example.com" || got[0].DomainCount != 0 {
+		t.Fatalf("got %+v, want broken listed with its URL and domain_count 0", got)
+	}
+}
