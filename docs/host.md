@@ -64,6 +64,44 @@ there's no `deploy/cloudflared.service` in this repo. `oakd` overwrites
 the service (see `internal/tunnel`); the placeholder ingress above is just
 enough for the service to start before the first deploy.
 
+### Rolling reload: `tunnel_connectors`
+
+Restarting a single `cloudflared` drops every tunnel connection for about a
+second, so every app returns 502/530 on each deploy. To avoid that, run two
+connectors (replicas) on the same tunnel with the `oak-cloudflared@.service`
+template unit, and list them in `oakd.toml`:
+
+```toml
+tunnel_connectors = [{unit = "oak-cloudflared@1", ready_url = "http://127.0.0.1:20251/ready"}, {unit = "oak-cloudflared@2", ready_url = "http://127.0.0.1:20252/ready"}]
+```
+
+After rewriting the config, `oakd` restarts the connectors one at a time, so
+one is always connected. systemd considers a connector started after its first
+edge connection, so `oakd` also polls its `ready_url` (cloudflared's `/ready`)
+until it reports all 4 connections (up to 30s) before touching the next one;
+an empty `ready_url` skips that wait. If a restart or the wait fails, `oakd`
+stops there, the remaining connectors keep the previous config, and the deploy
+fails with the old machines left running. `tunnel_connectors` defaults to a
+single `cloudflared` unit (the service above), which keeps working but still
+blips on every deploy.
+
+New boxes set this up via `box.sh`. To migrate an existing box with a single
+`cloudflared.service`, in this order (no gap: the new connectors start before
+the old one stops):
+
+```bash
+sudo install -m644 deploy/oak-cloudflared@.service /etc/systemd/system/   # or `make install`
+sudo systemctl daemon-reload
+sudo systemctl enable --now oak-cloudflared@1 oak-cloudflared@2
+# Both must answer 200 before the old connector goes away. `enable --now`
+# can exit 0 even when the start failed, so check explicitly:
+curl -fsS 127.0.0.1:20251/ready && curl -fsS 127.0.0.1:20252/ready
+# add to /etc/oak/oakd.toml, ABOVE any [[static_routes]] table:
+#   tunnel_connectors = [{unit = "oak-cloudflared@1", ready_url = "http://127.0.0.1:20251/ready"}, {unit = "oak-cloudflared@2", ready_url = "http://127.0.0.1:20252/ready"}]
+sudo systemctl disable --now cloudflared
+sudo systemctl restart oakd   # restarts every microVM
+```
+
 ## 4. Point DNS at the tunnel
 
 In the Cloudflare dashboard for the zone backing `OAK_DOMAIN`, add a wildcard
@@ -125,7 +163,7 @@ Two things to know:
 - **Restarting `oakd` reboots every running microVM.** An `oakd` restart kills
   the Firecracker children, so on start it reconciles and boots a fresh VM for
   each `running` machine (with the current `/24` subnet + bridge). Expect a
-  brief blip on every app during the deploy; the tunnel is bounced too when the
+  brief blip on every app during the deploy; the tunnel connectors are restarted too when the
   ingress is re-applied.
 - **The nftables ruleset is not touched by `make install`.** The `oak*`
   per-tenant rules live in `/etc/nftables.d/oak.nft`, written by

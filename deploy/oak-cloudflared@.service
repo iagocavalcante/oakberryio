@@ -1,0 +1,24 @@
+[Unit]
+Description=Cloudflare Tunnel connector %i (oakberryio)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# notify: cloudflared signals READY once its FIRST tunnel connection is
+# registered (of 4), so `systemctl restart` returns when this connector can
+# serve again, not when it is fully connected. oakd additionally polls the
+# /ready metrics endpoint until all connections are up before it restarts the
+# next replica.
+Type=notify
+TimeoutStartSec=30
+# --grace-period 5s: the default 30s would make every rolling restart wait 30s
+# on open WebSockets. The other connector takes new requests meanwhile and
+# long-lived connections reconnect.
+# --metrics 127.0.0.1:2025%i: 2025N, not 20241-20245, which a legacy
+# cloudflared.service grabs, so both can run side by side during migration.
+ExecStart=/usr/local/bin/cloudflared --no-autoupdate --config /etc/cloudflared/config.yml tunnel --grace-period 5s --metrics 127.0.0.1:2025%i run
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

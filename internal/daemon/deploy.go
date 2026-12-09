@@ -141,11 +141,12 @@ type Deployer struct {
 	// leave it nil, and tests that do (see testDeployer) set a fake.
 	EnsureBridge func(idx int) (bridge, gateway string, err error)
 
-	Domain       string
-	TunnelID     string
-	TunnelConfig string // path cloudflared reads its config from
-	TunnelCreds  string // cloudflared credentials-file path; defaults per credsFile()
-	APIPort      int
+	Domain           string
+	TunnelID         string
+	TunnelConfig     string             // path cloudflared reads its config from
+	TunnelConnectors []tunnel.Connector // cloudflared replicas, restarted one at a time
+	TunnelCreds      string             // cloudflared credentials-file path; defaults per credsFile()
+	APIPort          int
 
 	// DNS manages Cloudflare records for custom domains; nil means DNS
 	// management is off (no token configured) and DNS statuses are reported
@@ -1064,7 +1065,9 @@ func (d *Deployer) applyTunnel(ctx context.Context) error {
 	data := tunnel.Render(d.TunnelID, d.credsFile(), routes)
 	apply := d.ApplyTunnel
 	if apply == nil {
-		apply = tunnel.Apply
+		apply = func(path string, data []byte) error {
+			return tunnel.Apply(path, data, d.TunnelConnectors)
+		}
 	}
 	return apply(d.TunnelConfig, data)
 }
