@@ -69,12 +69,13 @@ type Config struct {
 	Domain       string `toml:"domain"`
 	TunnelID     string `toml:"tunnel_id"`
 	TunnelConfig string `toml:"tunnel_config"`
-	// TunnelUnits are the systemd units running cloudflared connectors for
-	// the tunnel. oakd restarts them one at a time after rewriting
-	// tunnel_config, so with two or more replicas an app deploy never drops
-	// the ingress. Defaults to ["cloudflared"] (a single hand-installed
-	// service, which does blip). See docs/host.md.
-	TunnelUnits []string `toml:"tunnel_units"`
+	// TunnelConnectors are the cloudflared replicas for the tunnel. oakd
+	// restarts them one at a time after rewriting tunnel_config, waiting for
+	// each one's ready_url to report all connections, so with two or more
+	// replicas an app deploy never drops the ingress. Defaults to a single
+	// "cloudflared" unit (a hand-installed service, which does blip). See
+	// docs/host.md.
+	TunnelConnectors []tunnel.Connector `toml:"tunnel_connectors"`
 	// TunnelCreds is the cloudflared credentials-file path. Not in the
 	// original oakd.toml sample; added because tunnel.Render needs one and
 	// there's no other sensible source for it. Defaults to
@@ -120,8 +121,8 @@ func (c *Config) applyDefaults() {
 		// restarts (listenUnix only removes the socket file within it).
 		c.Socket = "/run/oak/oak.sock"
 	}
-	if len(c.TunnelUnits) == 0 {
-		c.TunnelUnits = []string{"cloudflared"}
+	if len(c.TunnelConnectors) == 0 {
+		c.TunnelConnectors = []tunnel.Connector{{Unit: "cloudflared"}}
 	}
 	if c.Registry == "" {
 		c.Registry = "localhost:5000"
@@ -191,21 +192,21 @@ func New(ctx context.Context, cfg Config) (*Daemon, error) {
 	}
 
 	deployer := &Deployer{
-		Store:        st,
-		Runtime:      FirecrackerRuntime{},
-		Checker:      HTTPChecker{},
-		DataDir:      cfg.DataDir,
-		LogDir:       cfg.LogDir,
-		Identity:     identity,
-		Registry:     cfg.Registry,
-		BaseCtx:      ctx,
-		Domain:       cfg.Domain,
-		TunnelID:     cfg.TunnelID,
-		TunnelConfig: cfg.TunnelConfig,
-		TunnelUnits:  cfg.TunnelUnits,
-		TunnelCreds:  cfg.TunnelCreds,
-		APIPort:      cfg.APIPort,
-		StaticRoutes: staticRoutes,
+		Store:            st,
+		Runtime:          FirecrackerRuntime{},
+		Checker:          HTTPChecker{},
+		DataDir:          cfg.DataDir,
+		LogDir:           cfg.LogDir,
+		Identity:         identity,
+		Registry:         cfg.Registry,
+		BaseCtx:          ctx,
+		Domain:           cfg.Domain,
+		TunnelID:         cfg.TunnelID,
+		TunnelConfig:     cfg.TunnelConfig,
+		TunnelConnectors: cfg.TunnelConnectors,
+		TunnelCreds:      cfg.TunnelCreds,
+		APIPort:          cfg.APIPort,
+		StaticRoutes:     staticRoutes,
 	}
 
 	deployer.DNS = loadDNSClient(cfg.CloudflareTokenFile)

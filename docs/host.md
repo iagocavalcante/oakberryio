@@ -64,7 +64,7 @@ there's no `deploy/cloudflared.service` in this repo. `oakd` overwrites
 the service (see `internal/tunnel`); the placeholder ingress above is just
 enough for the service to start before the first deploy.
 
-### Rolling reload: `tunnel_units`
+### Rolling reload: `tunnel_connectors`
 
 Restarting a single `cloudflared` drops every tunnel connection for about a
 second, so every app returns 502/530 on each deploy. To avoid that, run two
@@ -72,14 +72,18 @@ connectors (replicas) on the same tunnel with the `oak-cloudflared@.service`
 template unit, and list them in `oakd.toml`:
 
 ```toml
-tunnel_units = ["oak-cloudflared@1", "oak-cloudflared@2"]
+tunnel_connectors = [{unit = "oak-cloudflared@1", ready_url = "http://127.0.0.1:20251/ready"}, {unit = "oak-cloudflared@2", ready_url = "http://127.0.0.1:20252/ready"}]
 ```
 
-After rewriting the config, `oakd` restarts the units one at a time, so one
-is always connected. If a restart fails, `oakd` stops there, the remaining
-units keep the previous config, and the deploy fails with the old machines
-left running. `tunnel_units` defaults to `["cloudflared"]` (the single service
-above), which keeps working but still blips on every deploy.
+After rewriting the config, `oakd` restarts the connectors one at a time, so
+one is always connected. systemd considers a connector started after its first
+edge connection, so `oakd` also polls its `ready_url` (cloudflared's `/ready`)
+until it reports all 4 connections (up to 30s) before touching the next one;
+an empty `ready_url` skips that wait. If a restart or the wait fails, `oakd`
+stops there, the remaining connectors keep the previous config, and the deploy
+fails with the old machines left running. `tunnel_connectors` defaults to a
+single `cloudflared` unit (the service above), which keeps working but still
+blips on every deploy.
 
 New boxes set this up via `box.sh`. To migrate an existing box with a single
 `cloudflared.service`, in this order (no gap: the new connectors start before
@@ -93,7 +97,7 @@ sudo systemctl enable --now oak-cloudflared@1 oak-cloudflared@2
 # can exit 0 even when the start failed, so check explicitly:
 curl -fsS 127.0.0.1:20251/ready && curl -fsS 127.0.0.1:20252/ready
 # add to /etc/oak/oakd.toml, ABOVE any [[static_routes]] table:
-#   tunnel_units = ["oak-cloudflared@1", "oak-cloudflared@2"]
+#   tunnel_connectors = [{unit = "oak-cloudflared@1", ready_url = "http://127.0.0.1:20251/ready"}, {unit = "oak-cloudflared@2", ready_url = "http://127.0.0.1:20252/ready"}]
 sudo systemctl disable --now cloudflared
 sudo systemctl restart oakd   # restarts every microVM
 ```

@@ -6,10 +6,13 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/BurntSushi/toml"
 	"github.com/iagocavalcante/oakberryio/internal/cfdns"
+	"github.com/iagocavalcante/oakberryio/internal/tunnel"
 )
 
 // TestNewSkipsInvalidStaticRouteHostname confirms an invalid static-route
@@ -97,16 +100,27 @@ func TestNewWithBadTokenFileWarnsAndLeavesDNSOff(t *testing.T) {
 	}
 }
 
-func TestApplyDefaultsTunnelUnits(t *testing.T) {
+func TestTunnelConnectorsConfig(t *testing.T) {
+	const line = `tunnel_connectors = [{unit = "oak-cloudflared@1", ready_url = "http://127.0.0.1:20251/ready"}, {unit = "oak-cloudflared@2", ready_url = "http://127.0.0.1:20252/ready"}]`
 	var c Config
+	if _, err := toml.Decode(line, &c); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
 	c.applyDefaults()
-	if got := c.TunnelUnits; len(got) != 1 || got[0] != "cloudflared" {
-		t.Fatalf("TunnelUnits = %v, want [cloudflared]", got)
+	want := []tunnel.Connector{
+		{Unit: "oak-cloudflared@1", ReadyURL: "http://127.0.0.1:20251/ready"},
+		{Unit: "oak-cloudflared@2", ReadyURL: "http://127.0.0.1:20252/ready"},
+	}
+	if !reflect.DeepEqual(c.TunnelConnectors, want) {
+		t.Fatalf("TunnelConnectors = %+v, want %+v", c.TunnelConnectors, want)
 	}
 
-	c = Config{TunnelUnits: []string{"oak-cloudflared@1", "oak-cloudflared@2"}}
+	c = Config{}
+	if _, err := toml.Decode(`api_port = 7000`, &c); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
 	c.applyDefaults()
-	if got := c.TunnelUnits; len(got) != 2 || got[0] != "oak-cloudflared@1" {
-		t.Fatalf("explicit TunnelUnits overwritten: %v", got)
+	if want := []tunnel.Connector{{Unit: "cloudflared"}}; !reflect.DeepEqual(c.TunnelConnectors, want) {
+		t.Fatalf("default TunnelConnectors = %+v, want %+v", c.TunnelConnectors, want)
 	}
 }

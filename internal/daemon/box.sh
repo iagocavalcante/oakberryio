@@ -113,7 +113,7 @@ registry = "localhost:5000"
 domain = "${OAK_DOMAIN}"
 tunnel_id = ""
 tunnel_config = "/etc/cloudflared/config.yml"
-tunnel_units = ["oak-cloudflared@1", "oak-cloudflared@2"]
+tunnel_connectors = [{unit = "oak-cloudflared@1", ready_url = "http://127.0.0.1:20251/ready"}, {unit = "oak-cloudflared@2", ready_url = "http://127.0.0.1:20252/ready"}]
 key_file = "/etc/oak/key"
 socket = "/run/oak/oak.sock"
 log_dir = "/var/log/oak"

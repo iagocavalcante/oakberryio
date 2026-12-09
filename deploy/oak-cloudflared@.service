@@ -4,8 +4,11 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-# notify: cloudflared signals READY once a tunnel connection is registered,
-# so `systemctl restart` returns only when this connector can serve again.
+# notify: cloudflared signals READY once its FIRST tunnel connection is
+# registered (of 4), so `systemctl restart` returns when this connector can
+# serve again, not when it is fully connected. oakd additionally polls the
+# /ready metrics endpoint until all connections are up before it restarts the
+# next replica.
 Type=notify
 TimeoutStartSec=30
 # --grace-period 5s: the default 30s would make every rolling restart wait 30s

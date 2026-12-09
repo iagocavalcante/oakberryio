@@ -189,7 +189,7 @@ func testDeployer(t *testing.T, rt Runtime, chk Checker) *Deployer {
 		// What Config.applyDefaults sets. Tests that leave ApplyTunnel nil
 		// reach the real systemctl, which fails with tunnel.ErrRestart on
 		// macOS/CI -- the failure mode the callers must tolerate.
-		TunnelUnits: []string{"cloudflared"},
+		TunnelConnectors: []tunnel.Connector{{Unit: "cloudflared"}},
 	}
 }
 
