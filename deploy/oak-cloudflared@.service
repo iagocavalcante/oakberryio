@@ -13,7 +13,7 @@ TimeoutStartSec=30
 # long-lived connections reconnect.
 # --metrics 127.0.0.1:2025%i: 2025N, not 20241-20245, which a legacy
 # cloudflared.service grabs, so both can run side by side during migration.
-ExecStart=/usr/local/bin/cloudflared --no-autoupdate --config /etc/cloudflared/config.yml tunnel --grace-period 5s run --metrics 127.0.0.1:2025%i
+ExecStart=/usr/local/bin/cloudflared --no-autoupdate --config /etc/cloudflared/config.yml tunnel --grace-period 5s --metrics 127.0.0.1:2025%i run
 Restart=on-failure
 RestartSec=5s
 

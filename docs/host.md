@@ -89,7 +89,11 @@ the old one stops):
 sudo install -m644 deploy/oak-cloudflared@.service /etc/systemd/system/   # or `make install`
 sudo systemctl daemon-reload
 sudo systemctl enable --now oak-cloudflared@1 oak-cloudflared@2
-# add to /etc/oak/oakd.toml:  tunnel_units = ["oak-cloudflared@1", "oak-cloudflared@2"]
+# Both must answer 200 before the old connector goes away. `enable --now`
+# can exit 0 even when the start failed, so check explicitly:
+curl -fsS 127.0.0.1:20251/ready && curl -fsS 127.0.0.1:20252/ready
+# add to /etc/oak/oakd.toml, ABOVE any [[static_routes]] table:
+#   tunnel_units = ["oak-cloudflared@1", "oak-cloudflared@2"]
 sudo systemctl disable --now cloudflared
 sudo systemctl restart oakd   # restarts every microVM
 ```
