@@ -41,10 +41,20 @@ type fakeHandle struct {
 	// race e.g. TestDeployFailingHealthCheckLeavesOldRunningAndDeletesNew's
 	// assertion that the first deploy's machine is still "running".
 	waitCh chan error
+
+	// onStop, when set, runs inside Stop before it returns, so a test can
+	// observe the world at the moment an old machine is being stopped.
+	onStop func()
 }
 
-func (h *fakeHandle) PID() int                       { return h.pid }
-func (h *fakeHandle) Stop(ctx context.Context) error { h.stopped = true; return nil }
+func (h *fakeHandle) PID() int { return h.pid }
+func (h *fakeHandle) Stop(ctx context.Context) error {
+	h.stopped = true
+	if h.onStop != nil {
+		h.onStop()
+	}
+	return nil
+}
 
 func (h *fakeHandle) Wait(ctx context.Context) error {
 	select {
@@ -81,6 +91,9 @@ type fakeRuntime struct {
 	// already-resolved channel so that machine's Wait returns immediately
 	// while every other call keeps blocking on r.waitCh like before.
 	onStart func(spec vm.Spec, guest mmds.Guest) chan error
+
+	// onStop is handed to every fakeHandle Start creates (see fakeHandle.onStop).
+	onStop func()
 }
 
 func (r *fakeRuntime) BuildRootfs(ctx context.Context, image, out string) (*rootfs.ImageMeta, error) {
@@ -106,7 +119,7 @@ func (r *fakeRuntime) Start(ctx context.Context, spec vm.Spec, meta mmds.Guest) 
 	r.nextPID++
 	r.starts = append(r.starts, spec)
 	r.startCtx = ctx
-	return &fakeHandle{pid: r.nextPID, waitCh: waitCh}, nil
+	return &fakeHandle{pid: r.nextPID, waitCh: waitCh, onStop: r.onStop}, nil
 }
 
 // writeChildExitMarker writes a log file containing oak-init's real
@@ -738,6 +751,106 @@ func TestApplyTunnelRoutesCustomDomainsToSameService(t *testing.T) {
 	if !(defaultIdx < firstIdx && firstIdx < secondIdx && secondIdx < oakIdx) {
 		t.Fatalf("route order wrong: default=%d misesnag=%d www=%d oak=%d\n%s", defaultIdx, firstIdx, secondIdx, oakIdx, config)
 	}
+}
+
+// The cutover must point the tunnel at the new machine before the old one
+// is stopped: stopping first leaves the route aimed at a dead IP until the
+// ingress is rewritten.
+func TestDeployRoutesTunnelToNewMachineBeforeStoppingOld(t *testing.T) {
+	rt := &fakeRuntime{}
+	d := testDeployer(t, rt, &fakeChecker{healthy: true})
+	tunnelConfig := filepath.Join(t.TempDir(), "config.yml")
+	d.Domain = "example.com"
+	d.TunnelID = "tid"
+	d.TunnelConfig = tunnelConfig
+	d.ApplyTunnel = writeTunnelOnly
+
+	// Installed before the first deploy so the old machine's handle carries
+	// it; it only records once the second deploy starts stopping things.
+	var configAtStop string
+	rt.onStop = func() {
+		raw, err := os.ReadFile(tunnelConfig)
+		if err != nil {
+			t.Errorf("read tunnel config at stop: %v", err)
+			return
+		}
+		configAtStop = string(raw)
+	}
+
+	cfg := baseConfig("hello")
+	cfg.Services = []appconfig.Service{{InternalPort: 8080}}
+	oldID, err := d.Deploy(context.Background(), cfg, "img:1", nil)
+	if err != nil {
+		t.Fatalf("first deploy: %v", err)
+	}
+	old, err := d.Store.Machine(oldID)
+	if err != nil {
+		t.Fatalf("old machine: %v", err)
+	}
+
+	newID, err := d.Deploy(context.Background(), cfg, "img:2", nil)
+	if err != nil {
+		t.Fatalf("second deploy: %v", err)
+	}
+	newM, err := d.Store.Machine(newID)
+	if err != nil {
+		t.Fatalf("new machine: %v", err)
+	}
+
+	if configAtStop == "" {
+		t.Fatal("old machine was never stopped")
+	}
+	if !strings.Contains(configAtStop, fmt.Sprintf("http://%s:8080", newM.IP)) {
+		t.Fatalf("when the old machine was stopped, the tunnel did not route to the new one (%s):\n%s", newM.IP, configAtStop)
+	}
+	if strings.Contains(configAtStop, fmt.Sprintf("http://%s:8080", old.IP)) {
+		t.Fatalf("tunnel still routed to the old machine (%s) while both ran:\n%s", old.IP, configAtStop)
+	}
+	if n := strings.Count(configAtStop, "hostname: hello.example.com"); n != 1 {
+		t.Fatalf("want exactly one route for hello.example.com, got %d:\n%s", n, configAtStop)
+	}
+}
+
+// If cloudflared fails to reload, it keeps serving the previous ingress,
+// which points at the old machine; stopping it would take the app offline.
+func TestDeployKeepsOldMachineWhenTunnelReloadFails(t *testing.T) {
+	d := testDeployer(t, &fakeRuntime{}, &fakeChecker{healthy: true})
+	d.Domain = "example.com"
+	d.TunnelID = "tid"
+	d.TunnelConfig = filepath.Join(t.TempDir(), "config.yml")
+	d.ApplyTunnel = func(path string, data []byte) error {
+		if err := writeTunnelOnly(path, data); err != nil {
+			return err
+		}
+		return fmt.Errorf("%w: boom", tunnel.ErrRestart)
+	}
+
+	cfg := baseConfig("hello")
+	cfg.Services = []appconfig.Service{{InternalPort: 8080}}
+	oldID, err := d.Deploy(context.Background(), cfg, "img:1", nil)
+	if err != nil {
+		t.Fatalf("first deploy: %v", err)
+	}
+	var out strings.Builder
+	newID, err := d.Deploy(context.Background(), cfg, "img:2", func(s string) { out.WriteString(s) })
+	if err != nil {
+		t.Fatalf("second deploy should succeed with a warning, got: %v", err)
+	}
+	if !strings.Contains(out.String(), "warning: tunnel restart failed") {
+		t.Fatalf("want a tunnel warning in the stream, got:\n%s", out.String())
+	}
+	for _, id := range []string{oldID, newID} {
+		m, err := d.Store.Machine(id)
+		if err != nil || m.State != "running" {
+			t.Fatalf("machine %s: state=%q err=%v, want running", id, m.State, err)
+		}
+	}
+}
+
+// writeTunnelOnly is an ApplyTunnel stand-in that writes the config and
+// reports a successful cloudflared reload without touching systemd.
+func writeTunnelOnly(path string, data []byte) error {
+	return os.WriteFile(path, data, 0644)
 }
 
 func TestApplyTunnelIncludesStaticRoutes(t *testing.T) {

@@ -157,6 +157,11 @@ type Deployer struct {
 	// route -- see Config.StaticRoutes in daemon.go.
 	StaticRoutes []tunnel.Route
 
+	// ApplyTunnel writes the rendered cloudflared config and reloads
+	// cloudflared. Nil means tunnel.Apply; tests swap it to control
+	// whether the reload succeeds.
+	ApplyTunnel func(path string, data []byte) error
+
 	// HealthTimeout/HealthInterval override the health-check poll budget
 	// (default 60s / 1s) -- present so tests can exercise a failing health
 	// check without actually waiting a minute.
@@ -572,27 +577,39 @@ func (d *Deployer) bootFromRelease(ctx context.Context, cfg *appconfig.Config, r
 	}
 	go d.watchMachine(id, handle)
 
-	if err := d.stopOldMachines(ctx, cfg.App, id); err != nil {
-		return id, fmt.Errorf("stop previous machines for %s: %w", cfg.App, err)
-	}
-
-	// The machine is healthy and the old ones are gone: this is the outcome
-	// line the CLI keys on (see internal/cli's stream readers), and it must
-	// go out *before* applyTunnel. Applying the ingress restarts cloudflared,
-	// which drops every connection through the tunnel -- including this very
-	// progress stream when the client is remote (`oak deploy` from CI). A
-	// client that has already seen "ok" treats that reset as success.
+	// Cutover order: route traffic to the new machine, then stop the old
+	// ones. Both are "running" in between; applyTunnel routes each app to
+	// its newest running machine only, so the ingress never points at a
+	// machine that is about to go away.
+	//
+	// "ok" is the outcome line the CLI keys on (see internal/cli's stream
+	// readers), and it must go out *before* applyTunnel. Applying the
+	// ingress restarts cloudflared, which drops every connection through
+	// the tunnel -- including this very progress stream when the client is
+	// remote (`oak deploy` from CI). A client that has already seen "ok"
+	// treats that reset as success.
 	emit(fmt.Sprintf("ok %s\n", id))
 
 	if err := d.applyTunnel(ctx); err != nil {
+		// cloudflared is still serving its previous ingress, which points
+		// at the old machines, so they stay up: stopping them now would
+		// take the app offline. The next deploy (or restart) supersedes
+		// them, and its own stopOldMachines stops every older machine.
 		if errors.Is(err, tunnel.ErrRestart) {
-			// The config is on disk; cloudflared just didn't reload it. The
-			// deploy itself succeeded -- surface a warning rather than
-			// failing a deploy whose machine is up and healthy.
-			emit(fmt.Sprintf("tunnel restart failed: %v; deploy is live\n", err))
+			// The new config is on disk; cloudflared just didn't reload
+			// it. The new machine is healthy, so this is a warning, not a
+			// failed deploy.
+			emit(fmt.Sprintf("warning: tunnel restart failed: %v; previous machines left running until cloudflared reloads\n", err))
 			return id, nil
 		}
 		return id, fmt.Errorf("apply tunnel config: %w", err)
+	}
+
+	// The stream may already be gone (see "ok" above), which cancels ctx;
+	// stopping the old machines must still be a clean shutdown, not a
+	// cancelled one that falls through to a force kill.
+	if err := d.stopOldMachines(context.WithoutCancel(ctx), cfg.App, id); err != nil {
+		return id, fmt.Errorf("stop previous machines for %s: %w", cfg.App, err)
 	}
 
 	return id, nil
@@ -662,6 +679,13 @@ func (d *Deployer) Destroy(ctx context.Context, app string) error {
 		return fmt.Errorf("list machines for %s: %w", app, err)
 	}
 	for _, m := range machines {
+		// Mark the row superseded before stopping it, so this machine's
+		// watchMachine goroutine sees it is no longer "running" when its
+		// process exits and leaves the row and the tunnel alone. Otherwise
+		// it re-applies the tunnel, restarting cloudflared a second time.
+		if err := d.Store.SetMachineState(m.ID, "stopped", 0); err != nil {
+			return fmt.Errorf("mark old machine %s stopped: %w", m.ID, err)
+		}
 		if handle := d.getHandle(m.ID); handle != nil {
 			_ = handle.Stop(ctx) // best-effort: still remove the DB row below either way
 		}
@@ -857,6 +881,13 @@ func (d *Deployer) stopOldMachines(ctx context.Context, app, newID string) error
 		if m.ID == newID || m.State != "running" {
 			continue
 		}
+		// Mark the row superseded before stopping it, so this machine's
+		// watchMachine goroutine sees it is no longer "running" when its
+		// process exits and leaves the row and the tunnel alone. Otherwise
+		// it re-applies the tunnel, restarting cloudflared a second time.
+		if err := d.Store.SetMachineState(m.ID, "stopped", 0); err != nil {
+			return fmt.Errorf("mark old machine %s stopped: %w", m.ID, err)
+		}
 		if handle := d.getHandle(m.ID); handle != nil {
 			_ = handle.Stop(ctx) // best-effort: still remove the DB row below either way
 		}
@@ -964,8 +995,10 @@ func envSliceToMap(env []string) map[string]string {
 	return m
 }
 
-// applyTunnel re-renders and applies the cloudflared config from every
-// currently running machine across all apps, plus any configured static
+// applyTunnel re-renders and applies the cloudflared config from the
+// newest running machine of each app (during a deploy's cutover the new
+// and old machines are both running, and only the new one may take
+// traffic), plus any configured static
 // routes, plus the fixed route to oak's own API. A no-op when the tunnel
 // isn't configured (e.g. TunnelID unset in tests or before the operator has
 // run `cloudflared tunnel create`).
@@ -982,12 +1015,15 @@ func (d *Deployer) applyTunnel(ctx context.Context) error {
 	}
 
 	routes := make([]tunnel.Route, 0, len(machines)+1)
-	// Panel-added domains per app, loaded once per app (an app may have
-	// several running machines during a deploy), and the hostnames already
-	// routed so a panel domain isn't emitted once per machine.
-	panelDomains := map[string][]string{}
-	routedPanel := map[string]bool{}
+	// RunningMachines is newest first, so the first machine seen for an app
+	// is the one that takes its traffic; any older one still running is
+	// mid-cutover and about to be stopped.
+	routed := map[string]bool{}
 	for _, m := range machines {
+		if routed[m.App] {
+			continue
+		}
+		routed[m.App] = true
 		cfg, err := d.appConfig(m.App)
 		if err != nil {
 			return fmt.Errorf("app config for %s: %w", m.App, err)
@@ -1006,19 +1042,11 @@ func (d *Deployer) applyTunnel(ctx context.Context) error {
 				Service:  service,
 			})
 		}
-		hosts, loaded := panelDomains[m.App]
-		if !loaded {
-			hosts, err = d.Store.AppDomains(m.App)
-			if err != nil {
-				return fmt.Errorf("panel domains for %s: %w", m.App, err)
-			}
-			panelDomains[m.App] = hosts
+		hosts, err := d.Store.AppDomains(m.App)
+		if err != nil {
+			return fmt.Errorf("panel domains for %s: %w", m.App, err)
 		}
 		for _, domain := range hosts {
-			if routedPanel[domain] {
-				continue
-			}
-			routedPanel[domain] = true
 			routes = append(routes, tunnel.Route{
 				Hostname: domain,
 				Service:  service,
@@ -1034,7 +1062,11 @@ func (d *Deployer) applyTunnel(ctx context.Context) error {
 	})
 
 	data := tunnel.Render(d.TunnelID, d.credsFile(), routes)
-	return tunnel.Apply(d.TunnelConfig, data)
+	apply := d.ApplyTunnel
+	if apply == nil {
+		apply = tunnel.Apply
+	}
+	return apply(d.TunnelConfig, data)
 }
 
 // appConfig returns app's parsed config, loading and caching it from the
