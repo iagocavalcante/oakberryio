@@ -10,10 +10,10 @@ import (
 	"strings"
 )
 
-// ErrRestart wraps any failure to restart cloudflared after writing a new
-// config, so callers can distinguish "config written but cloudflared didn't
-// pick it up" (errors.Is(err, ErrRestart)) from a failure to write the
-// config at all.
+// ErrRestart wraps any failure to restart a cloudflared unit after writing a
+// new config, so callers can distinguish "config written but cloudflared
+// didn't pick it up" (errors.Is(err, ErrRestart)) from a failure to write
+// the config at all.
 var ErrRestart = errors.New("tunnel: cloudflared restart failed")
 
 // Route is one cloudflared ingress rule: a hostname and the local service it
@@ -43,14 +43,10 @@ func Render(tunnelID, credsFile string, routes []Route) []byte {
 	return []byte(b.String())
 }
 
-// restartCloudflared reloads cloudflared's ingress config.
-//
-// ponytail: a full restart causes a ~2s ingress blip on every deploy;
-// upgrade path is Cloudflare's API for remote-managed tunnel config, which
-// pushes ingress changes without restarting the daemon at all. Not worth it
-// until the blip actually hurts.
-var restartCloudflared = func() error {
-	return exec.Command("systemctl", "restart", "cloudflared").Run()
+// restartUnit restarts one systemd unit and returns once it is back up
+// (the oak-cloudflared@ units are Type=notify, so that means connected).
+var restartUnit = func(unit string) error {
+	return exec.Command("systemctl", "restart", unit).Run()
 }
 
 // writeAtomic writes data to path via a temp file + rename, so a concurrent
@@ -67,14 +63,30 @@ func writeAtomic(path string, data []byte) error {
 	return nil
 }
 
-// Apply atomically writes data to path and restarts cloudflared so it picks
-// up the new config.
-func Apply(path string, data []byte) error {
+// Apply atomically writes data to path and restarts each of units, in order
+// and one at a time, so they pick up the new config.
+//
+// The units are replicas: several cloudflared connectors on the same tunnel.
+// Restarting them one by one means at least one connector is always
+// connected and serving, so a deploy doesn't drop the apps' ingress (a
+// single cloudflared restart cuts every connection for ~1s). Each restart
+// returns only once that connector has re-registered.
+//
+// If a restart fails, Apply stops at once and returns an error wrapping
+// ErrRestart that names the unit. The remaining units keep serving the
+// previous config, so the caller can keep the old machines running. units
+// must not be empty; defaulting is the caller's job (see daemon.Config).
+func Apply(path string, data []byte, units []string) error {
+	if len(units) == 0 {
+		return errors.New("tunnel: no cloudflared units to restart")
+	}
 	if err := writeAtomic(path, data); err != nil {
 		return err
 	}
-	if err := restartCloudflared(); err != nil {
-		return fmt.Errorf("%w: %v", ErrRestart, err)
+	for _, u := range units {
+		if err := restartUnit(u); err != nil {
+			return fmt.Errorf("%w: unit %s: %v", ErrRestart, u, err)
+		}
 	}
 	return nil
 }

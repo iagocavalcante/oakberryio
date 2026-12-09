@@ -143,8 +143,9 @@ type Deployer struct {
 
 	Domain       string
 	TunnelID     string
-	TunnelConfig string // path cloudflared reads its config from
-	TunnelCreds  string // cloudflared credentials-file path; defaults per credsFile()
+	TunnelConfig string   // path cloudflared reads its config from
+	TunnelUnits  []string // cloudflared systemd units, restarted one at a time
+	TunnelCreds  string   // cloudflared credentials-file path; defaults per credsFile()
 	APIPort      int
 
 	// DNS manages Cloudflare records for custom domains; nil means DNS
@@ -1064,7 +1065,9 @@ func (d *Deployer) applyTunnel(ctx context.Context) error {
 	data := tunnel.Render(d.TunnelID, d.credsFile(), routes)
 	apply := d.ApplyTunnel
 	if apply == nil {
-		apply = tunnel.Apply
+		apply = func(path string, data []byte) error {
+			return tunnel.Apply(path, data, d.TunnelUnits)
+		}
 	}
 	return apply(d.TunnelConfig, data)
 }

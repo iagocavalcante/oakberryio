@@ -64,6 +64,36 @@ there's no `deploy/cloudflared.service` in this repo. `oakd` overwrites
 the service (see `internal/tunnel`); the placeholder ingress above is just
 enough for the service to start before the first deploy.
 
+### Rolling reload: `tunnel_units`
+
+Restarting a single `cloudflared` drops every tunnel connection for about a
+second, so every app returns 502/530 on each deploy. To avoid that, run two
+connectors (replicas) on the same tunnel with the `oak-cloudflared@.service`
+template unit, and list them in `oakd.toml`:
+
+```toml
+tunnel_units = ["oak-cloudflared@1", "oak-cloudflared@2"]
+```
+
+After rewriting the config, `oakd` restarts the units one at a time, so one
+is always connected. If a restart fails, `oakd` stops there, the remaining
+units keep the previous config, and the deploy fails with the old machines
+left running. `tunnel_units` defaults to `["cloudflared"]` (the single service
+above), which keeps working but still blips on every deploy.
+
+New boxes set this up via `box.sh`. To migrate an existing box with a single
+`cloudflared.service`, in this order (no gap: the new connectors start before
+the old one stops):
+
+```bash
+sudo install -m644 deploy/oak-cloudflared@.service /etc/systemd/system/   # or `make install`
+sudo systemctl daemon-reload
+sudo systemctl enable --now oak-cloudflared@1 oak-cloudflared@2
+# add to /etc/oak/oakd.toml:  tunnel_units = ["oak-cloudflared@1", "oak-cloudflared@2"]
+sudo systemctl disable --now cloudflared
+sudo systemctl restart oakd   # restarts every microVM
+```
+
 ## 4. Point DNS at the tunnel
 
 In the Cloudflare dashboard for the zone backing `OAK_DOMAIN`, add a wildcard
@@ -125,7 +155,7 @@ Two things to know:
 - **Restarting `oakd` reboots every running microVM.** An `oakd` restart kills
   the Firecracker children, so on start it reconciles and boots a fresh VM for
   each `running` machine (with the current `/24` subnet + bridge). Expect a
-  brief blip on every app during the deploy; the tunnel is bounced too when the
+  brief blip on every app during the deploy; the tunnel connectors are restarted too when the
   ingress is re-applied.
 - **The nftables ruleset is not touched by `make install`.** The `oak*`
   per-tenant rules live in `/etc/nftables.d/oak.nft`, written by

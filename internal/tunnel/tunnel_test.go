@@ -4,6 +4,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -35,19 +37,25 @@ func TestRenderEmptyRoutesStillHasCatchAll(t *testing.T) {
 	}
 }
 
-func TestApplyWritesAtomicallyWithoutRestartingOnTestOverride(t *testing.T) {
-	restarted := false
-	orig := restartCloudflared
-	restartCloudflared = func() error { restarted = true; return nil }
-	t.Cleanup(func() { restartCloudflared = orig })
+// stubRestart replaces restartUnit with fn for the duration of the test.
+func stubRestart(t *testing.T, fn func(string) error) {
+	t.Helper()
+	orig := restartUnit
+	restartUnit = fn
+	t.Cleanup(func() { restartUnit = orig })
+}
+
+func TestApplyWritesAtomicallyAndRestartsUnitsInOrder(t *testing.T) {
+	var calls []string
+	stubRestart(t, func(u string) error { calls = append(calls, u); return nil })
 
 	path := filepath.Join(t.TempDir(), "config.yml")
 	data := []byte("tunnel: t\n")
-	if err := Apply(path, data); err != nil {
+	if err := Apply(path, data, []string{"a@1", "a@2"}); err != nil {
 		t.Fatalf("apply: %v", err)
 	}
-	if !restarted {
-		t.Fatal("want restartCloudflared to be called")
+	if want := []string{"a@1", "a@2"}; !reflect.DeepEqual(calls, want) {
+		t.Fatalf("restarts = %v, want %v", calls, want)
 	}
 
 	got, err := os.ReadFile(path)
@@ -62,17 +70,37 @@ func TestApplyWritesAtomicallyWithoutRestartingOnTestOverride(t *testing.T) {
 	}
 }
 
-func TestApplyRestartFailureIsErrRestart(t *testing.T) {
-	orig := restartCloudflared
-	restartCloudflared = func() error { return errors.New("boom") }
-	t.Cleanup(func() { restartCloudflared = orig })
+func TestApplyStopsAtFirstRestartFailure(t *testing.T) {
+	var calls []string
+	stubRestart(t, func(u string) error {
+		calls = append(calls, u)
+		return errors.New("boom")
+	})
 
 	path := filepath.Join(t.TempDir(), "config.yml")
-	err := Apply(path, []byte("tunnel: t\n"))
+	err := Apply(path, []byte("tunnel: t\n"), []string{"a@1", "a@2"})
 	if err == nil {
 		t.Fatal("want error")
 	}
 	if !errors.Is(err, ErrRestart) {
 		t.Fatalf("err = %v, want errors.Is(err, ErrRestart)", err)
+	}
+	if !strings.Contains(err.Error(), "a@1") {
+		t.Fatalf("err = %q, want it to name the failed unit a@1", err)
+	}
+	if want := []string{"a@1"}; !reflect.DeepEqual(calls, want) {
+		t.Fatalf("restarts = %v, want only %v", calls, want)
+	}
+}
+
+func TestApplyEmptyUnitsIsError(t *testing.T) {
+	called := false
+	stubRestart(t, func(string) error { called = true; return nil })
+
+	if err := Apply(filepath.Join(t.TempDir(), "config.yml"), []byte("x"), nil); err == nil {
+		t.Fatal("want error for empty units")
+	}
+	if called {
+		t.Fatal("no restart should be attempted")
 	}
 }

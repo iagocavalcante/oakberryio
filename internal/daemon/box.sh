@@ -98,6 +98,7 @@ install -m644 "${tmp}/deploy/oakd.service"                /etc/systemd/system/oa
 install -m644 "${tmp}/deploy/oak-backup.service"          /etc/systemd/system/oak-backup.service
 install -m644 "${tmp}/deploy/oak-backup.timer"            /etc/systemd/system/oak-backup.timer
 install -m644 "${tmp}/deploy/oak-docker-forward.service"  /etc/systemd/system/oak-docker-forward.service
+install -m644 "${tmp}/deploy/oak-cloudflared@.service"    /etc/systemd/system/oak-cloudflared@.service
 
 # ---- oakd.toml with a UNIQUE per-box token --------------------------------
 if [ -f /etc/oak/oakd.toml ]; then
@@ -112,6 +113,7 @@ registry = "localhost:5000"
 domain = "${OAK_DOMAIN}"
 tunnel_id = ""
 tunnel_config = "/etc/cloudflared/config.yml"
+tunnel_units = ["oak-cloudflared@1", "oak-cloudflared@2"]
 key_file = "/etc/oak/key"
 socket = "/run/oak/oak.sock"
 log_dir = "/var/log/oak"
@@ -140,7 +142,8 @@ box.sh: oakd is installed and running. One step left — the Cloudflare Tunnel:
   2. cloudflared tunnel create oak      # note the tunnel id it prints
   3. put that id in /etc/oak/oakd.toml  (tunnel_id = "...")
   4. add a wildcard DNS record: *.${OAK_DOMAIN} CNAME <tunnel-id>.cfargotunnel.com
-  5. sudo systemctl restart oakd
+  5. sudo systemctl enable --now oak-cloudflared@1 oak-cloudflared@2
+  6. sudo systemctl restart oakd
 
 Then deploy an app from your laptop with:  oak deploy
 Docs: https://github.com/${REPO}#readme

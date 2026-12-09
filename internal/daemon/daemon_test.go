@@ -96,3 +96,17 @@ func TestNewWithBadTokenFileWarnsAndLeavesDNSOff(t *testing.T) {
 		})
 	}
 }
+
+func TestApplyDefaultsTunnelUnits(t *testing.T) {
+	var c Config
+	c.applyDefaults()
+	if got := c.TunnelUnits; len(got) != 1 || got[0] != "cloudflared" {
+		t.Fatalf("TunnelUnits = %v, want [cloudflared]", got)
+	}
+
+	c = Config{TunnelUnits: []string{"oak-cloudflared@1", "oak-cloudflared@2"}}
+	c.applyDefaults()
+	if got := c.TunnelUnits; len(got) != 2 || got[0] != "oak-cloudflared@1" {
+		t.Fatalf("explicit TunnelUnits overwritten: %v", got)
+	}
+}
