@@ -296,7 +296,7 @@ func runSecrets(args []string) error {
 	}
 }
 
-// runRestart reboots app from its latest release, with no rebuild.
+// runRestart reboots app from its active release, with no rebuild.
 func runRestart(args []string) error {
 	if len(args) != 1 {
 		return fmt.Errorf("usage: oak restart <app>")
@@ -308,7 +308,7 @@ func runRestart(args []string) error {
 	return client.Restart(context.Background(), args[0], os.Stdout)
 }
 
-// runScale resizes an app's VM and reboots it from its latest release.
+// runScale resizes an app's VM and reboots it from its active release.
 func runScale(args []string) error {
 	fs := flag.NewFlagSet("scale", flag.ExitOnError)
 	memory := fs.String("memory", "", "memory size, e.g. 1gb, 512mb, or a bare integer for MB")

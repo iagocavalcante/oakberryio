@@ -258,21 +258,24 @@ func loadDNSClient(tokenFile string) DNSClient {
 	return &cfdns.Client{Token: token}
 }
 
-// Reconcile re-starts every machine the store thinks is running. A daemon
-// restart kills the Firecracker child processes that back them (see the
-// design doc: "Crash of oakd kills VMs"), so on start every 'running' row
-// needs a fresh Handle. A per-machine Start failure marks that machine
-// failed and reconcile continues with the rest, then applies the tunnel
-// config from whatever ended up running.
+// Reconcile restarts one approved machine per app after the previous
+// daemon's children have exited. Retire stale candidates and superseded rows
+// before starting any writer, then rebuild ingress from successful boots.
 func (d *Daemon) Reconcile(ctx context.Context) error {
-	machines, err := d.Store.RunningMachines()
+	if err := d.Store.PrepareReconcile(); err != nil {
+		return fmt.Errorf("prepare reconcile: %w", err)
+	}
+	machines, err := d.Store.ActiveMachines()
 	if err != nil {
 		return fmt.Errorf("reconcile: list running machines: %w", err)
 	}
 
 	for _, m := range machines {
 		if err := d.reconcileOne(ctx, m); err != nil {
-			_ = d.Store.SetMachineState(m.ID, "failed", 0)
+			log.Printf("oakd: reconcile machine %s for %s: %v", m.ID, m.App, err)
+			if stateErr := d.Store.SetMachineState(m.ID, "failed", 0); stateErr != nil {
+				return errors.Join(err, stateErr)
+			}
 		}
 	}
 
@@ -280,14 +283,19 @@ func (d *Daemon) Reconcile(ctx context.Context) error {
 }
 
 func (d *Daemon) reconcileOne(ctx context.Context, m store.Machine) error {
-	cfg, err := d.Deployer.appConfig(m.App)
-	if err != nil {
-		return fmt.Errorf("app config: %w", err)
-	}
+	return d.Deployer.reconcileOne(ctx, m)
+}
 
-	rel, err := d.Store.ReleaseByID(m.ReleaseID)
+func (d *Deployer) reconcileOne(ctx context.Context, m store.Machine) error {
+	if d.getHandle(m.ID) != nil {
+		return nil
+	}
+	rel, cfg, err := d.activeDeployment(m.App)
 	if err != nil {
-		return fmt.Errorf("release %d: %w", m.ReleaseID, err)
+		return err
+	}
+	if rel.ID != m.ReleaseID {
+		return fmt.Errorf("machine %s release %d is not active for %s", m.ID, m.ReleaseID, m.App)
 	}
 	rc, err := decodeReleaseCmd(rel.Cmd)
 	if err != nil {
@@ -298,11 +306,11 @@ func (d *Daemon) reconcileOne(ctx context.Context, m store.Machine) error {
 		return err
 	}
 
-	volSpecs, mounts, err := d.Deployer.resolveVolumes(cfg)
+	volSpecs, mounts, err := d.resolveVolumes(cfg)
 	if err != nil {
 		return fmt.Errorf("resolve volumes: %w", err)
 	}
-	envMap, err := d.Deployer.buildGuestEnv(cfg, imageEnv)
+	envMap, err := d.buildGuestEnv(cfg, imageEnv)
 	if err != nil {
 		return fmt.Errorf("build guest env: %w", err)
 	}
@@ -311,23 +319,23 @@ func (d *Daemon) reconcileOne(ctx context.Context, m store.Machine) error {
 		return fmt.Errorf("mac from ip %s: %w", m.IP, err)
 	}
 
-	idx, err := d.Deployer.subnetForApp(m.App)
+	idx, err := d.subnetForApp(m.App)
 	if err != nil {
 		return fmt.Errorf("subnet for machine %s: %w", m.ID, err)
 	}
-	bridge, gateway, err := d.Deployer.EnsureBridge(idx)
+	bridge, gateway, err := d.EnsureBridge(idx)
 	if err != nil {
 		return fmt.Errorf("ensure bridge for machine %s: %w", m.ID, err)
 	}
 
-	logDir := filepath.Join(d.Deployer.LogDir, m.App)
+	logDir := filepath.Join(d.LogDir, m.App)
 	if err := os.MkdirAll(logDir, 0755); err != nil {
 		return fmt.Errorf("mkdir log dir %s: %w", logDir, err)
 	}
 
 	spec := vm.Spec{
 		ID:        m.ID,
-		Kernel:    d.Deployer.kernel(),
+		Kernel:    d.kernel(),
 		RootFS:    rel.RootFS,
 		Volumes:   volSpecs,
 		Tap:       m.Tap,
@@ -338,8 +346,8 @@ func (d *Daemon) reconcileOne(ctx context.Context, m store.Machine) error {
 		MemoryMB:  int64(cfg.VM.MemoryMB),
 		CPUs:      int64(cfg.VM.CPUs),
 		LogPath:   filepath.Join(logDir, m.ID+".log"),
-		SocketDir: d.Deployer.socketDir(),
-		VsockUDS:  vsockSocketPath(d.Deployer.socketDir(), m.ID),
+		SocketDir: d.socketDir(),
+		VsockUDS:  vsockSocketPath(d.socketDir(), m.ID),
 		GuestCID:  vsockGuestCID,
 	}
 	guest := mmds.Guest{
@@ -358,26 +366,31 @@ func (d *Daemon) reconcileOne(ctx context.Context, m store.Machine) error {
 	// See Deploy's identical guard: a leftover socket file from before this
 	// machine's previous run (crashed daemon, crashed Firecracker) fails
 	// Config.Validate before Start ever gets to boot anything.
-	if err := os.Remove(filepath.Join(d.Deployer.socketDir(), m.ID+".sock")); err != nil && !os.IsNotExist(err) {
+	if err := os.Remove(filepath.Join(d.socketDir(), m.ID+".sock")); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove stale socket for %s: %w", m.ID, err)
 	}
 	if err := os.Remove(spec.VsockUDS); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove stale vsock socket for %s: %w", m.ID, err)
 	}
 
-	// Same BaseCtx reasoning as Deploy: this must outlive Reconcile's own
-	// ctx (bounded by the daemon startup sequence), or the VMM dies the
-	// moment Reconcile returns.
-	handle, err := d.Deployer.Runtime.Start(context.WithoutCancel(d.Deployer.baseCtx()), spec, guest)
+	disks, err := writableDisks(spec)
+	if err != nil {
+		return fmt.Errorf("writable disks: %w", err)
+	}
+	handle, err := d.startMachine(spec, guest, disks)
 	if err != nil {
 		return fmt.Errorf("start: %w", err)
 	}
-	d.Deployer.setHandle(m.ID, handle)
 
 	if err := d.Store.SetMachineState(m.ID, "running", handle.PID()); err != nil {
+		if stopErr := handle.Stop(context.WithoutCancel(ctx)); stopErr != nil {
+			go d.watchMachine(m.ID, handle)
+			return errors.Join(fmt.Errorf("set state: %w", err), fmt.Errorf("stop: %w", stopErr))
+		}
+		d.removeHandle(m.ID)
 		return fmt.Errorf("set state: %w", err)
 	}
-	go d.Deployer.watchMachine(m.ID, handle)
+	go d.watchMachine(m.ID, handle)
 	return nil
 }
 

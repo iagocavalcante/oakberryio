@@ -92,15 +92,15 @@ func (d *Deployer) underDomain(host string) bool {
 // appHostnames lists every hostname app serves, in order: the default one,
 // its oak.toml domains, then its panel-added domains. It makes no DNS
 // lookups. ErrAppNotFound if the app doesn't exist.
-func (d *Deployer) appHostnames(app string) ([]DomainInfo, error) {
-	cfg, err := d.appConfig(app)
+func (d *Deployer) appHostnames(app string, scope store.Scope) ([]DomainInfo, error) {
+	raw, panel, err := d.Store.VisibleDomains(scope, app)
 	if err != nil {
 		if errors.Is(err, store.ErrAppNotFound) {
 			return nil, fmt.Errorf("%w: %s", ErrAppNotFound, app)
 		}
 		return nil, err
 	}
-	panel, err := d.Store.AppDomains(app)
+	cfg, err := decodeAppConfig(app, raw)
 	if err != nil {
 		return nil, err
 	}
@@ -121,20 +121,6 @@ func (d *Deployer) appHostnames(app string) ([]DomainInfo, error) {
 	return out, nil
 }
 
-// customDomainCount is how many custom domains app serves: its oak.toml
-// domains plus its panel-added ones (the default hostname is not counted).
-func (d *Deployer) customDomainCount(app string) (int, error) {
-	cfg, err := d.appConfig(app)
-	if err != nil {
-		return 0, err
-	}
-	panel, err := d.Store.AppDomains(app)
-	if err != nil {
-		return 0, err
-	}
-	return len(cfg.Domains) + len(panel), nil
-}
-
 // findHostname returns app's entry for host (already lowercased).
 func findHostname(hosts []DomainInfo, host string) (DomainInfo, bool) {
 	for _, h := range hosts {
@@ -149,7 +135,11 @@ func findHostname(hosts []DomainInfo, host string) (DomainInfo, bool) {
 // Lookups run concurrently; results keep appHostnames' order. The default
 // hostname is covered by the wildcard record and never costs an API call.
 func (d *Deployer) ListDomains(ctx context.Context, app string) ([]DomainInfo, error) {
-	hosts, err := d.appHostnames(app)
+	return d.listDomains(ctx, app, store.Scope{Admin: true})
+}
+
+func (d *Deployer) listDomains(ctx context.Context, app string, scope store.Scope) ([]DomainInfo, error) {
+	hosts, err := d.appHostnames(app, scope)
 	if err != nil {
 		return nil, err
 	}
@@ -303,7 +293,7 @@ func (d *Deployer) AddDomain(ctx context.Context, app, host string) (DomainInfo,
 	if !appconfig.ValidDomain(host) {
 		return DomainInfo{}, fmt.Errorf("%w: %q", ErrInvalidHostname, host)
 	}
-	appHosts, err := d.appHostnames(app)
+	appHosts, err := d.appHostnames(app, store.Scope{Admin: true})
 	if err != nil {
 		return DomainInfo{}, err
 	}
@@ -377,7 +367,7 @@ func (d *Deployer) ensureRecord(ctx context.Context, host string) error {
 // refused with ErrNotPanelDomain.
 func (d *Deployer) RemoveDomain(ctx context.Context, app, host string) (DomainInfo, error) {
 	host = strings.ToLower(host)
-	appHosts, err := d.appHostnames(app)
+	appHosts, err := d.appHostnames(app, store.Scope{Admin: true})
 	if err != nil {
 		return DomainInfo{}, err
 	}
@@ -460,7 +450,7 @@ func (d *Deployer) PointDNS(ctx context.Context, app, host string, replace bool)
 	if d.DNS == nil || target == "" {
 		return DomainInfo{}, ErrDNSDisabled
 	}
-	appHosts, err := d.appHostnames(app)
+	appHosts, err := d.appHostnames(app, store.Scope{Admin: true})
 	if err != nil {
 		return DomainInfo{}, err
 	}

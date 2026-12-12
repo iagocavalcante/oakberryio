@@ -137,3 +137,19 @@ func TestTarContextAllowlistDescendsForExceptions(t *testing.T) {
 		}
 	}
 }
+
+func TestTarContextSkipsWorktreeGitFileWithoutDroppingSiblings(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, ".git"), "gitdir: ../main/.git/worktrees/feature")
+	writeFile(t, filepath.Join(dir, "Dockerfile"), "FROM scratch")
+	writeFile(t, filepath.Join(dir, "app.txt"), "hello")
+
+	buf, err := tarContext(dir, "Dockerfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := tarNames(t, buf.Bytes())
+	if names[".git"] || !names["Dockerfile"] || !names["app.txt"] {
+		t.Fatalf("worktree context = %v, want Dockerfile and app.txt only", names)
+	}
+}

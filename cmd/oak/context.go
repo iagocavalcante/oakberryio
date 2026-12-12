@@ -34,6 +34,7 @@ import (
 // these repos' build contexts are tens of MB (see the design doc's "out of
 // scope" section), so that's simpler and plenty fast.
 func tarContext(root, dockerfile string) (*bytes.Buffer, error) {
+	dockerfile = filepath.ToSlash(filepath.Clean(dockerfile))
 	var patterns []string
 	f, err := os.Open(filepath.Join(root, ".dockerignore"))
 	switch {
@@ -68,12 +69,17 @@ func tarContext(root, dockerfile string) (*bytes.Buffer, error) {
 		relSlash := filepath.ToSlash(rel)
 
 		if relSlash == ".git" {
-			return fs.SkipDir
+			// A worktree has a .git file. SkipDir on a file would also
+			// skip every subsequent entry in its parent directory.
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
 		}
 		if relSlash == ".dockerignore" {
 			return nil
 		}
-		if relSlash == filepath.ToSlash(filepath.Clean(dockerfile)) {
+		if relSlash == dockerfile {
 			return tarEntry(tw, p, relSlash, d)
 		}
 		match, err := pm.MatchesOrParentMatches(relSlash)
@@ -89,7 +95,9 @@ func tarContext(root, dockerfile string) (*bytes.Buffer, error) {
 			// something beneath it; only its own entry is dropped. This is
 			// `docker build`'s rule too, and an allowlist-style
 			// .dockerignore depends on it.
-			if exceptionBelow(pm, relSlash) {
+			// The chosen Dockerfile is an implicit exception, including
+			// when its parent directory is itself ignored.
+			if strings.HasPrefix(dockerfile, relSlash+"/") || exceptionBelow(pm, relSlash) {
 				return nil
 			}
 			return fs.SkipDir

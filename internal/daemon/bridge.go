@@ -57,11 +57,6 @@ func (d *Daemon) ensureBridge(idx int) (bridge, gateway string, err error) {
 // scoped to what that client is allowed to see (requesterCanSee). Wired
 // into every bridge's dns.Server as the shared Resolve callback.
 func (d *Daemon) resolveDNS(app string, srcIP net.IP) []net.IP {
-	machines, err := d.Store.MachinesForApp(app)
-	if err != nil {
-		return nil
-	}
-
 	if !d.requesterCanSee(app, srcIP) {
 		// Deliberately indistinguishable from "app doesn't exist": both
 		// return no IPs, and dns.Server turns an empty result into NXDOMAIN
@@ -70,16 +65,13 @@ func (d *Daemon) resolveDNS(app string, srcIP net.IP) []net.IP {
 		return nil
 	}
 
-	var ips []net.IP
-	for _, m := range machines {
-		if m.State != "running" {
-			continue
-		}
-		if ip := net.ParseIP(m.IP); ip != nil {
-			ips = append(ips, ip)
-		}
+	// An old VM can outlive a successful cutover if Stop fails. Only
+	// advertise the approved release, and never a displaced disk owner.
+	ip, err := d.Store.ActiveMachineIP(app)
+	if err != nil || ip == nil {
+		return nil
 	}
-	return ips
+	return []net.IP{ip}
 }
 
 // requesterCanSee reports whether a DNS query from srcIP may see app's

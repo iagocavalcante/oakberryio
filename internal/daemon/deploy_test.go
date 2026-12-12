@@ -180,15 +180,13 @@ func openTestStore(t *testing.T) *store.Store {
 func testDeployer(t *testing.T, rt Runtime, chk Checker) *Deployer {
 	t.Helper()
 	return &Deployer{
-		Store:        openTestStore(t),
-		Runtime:      rt,
-		Checker:      chk,
-		DataDir:      t.TempDir(),
-		LogDir:       t.TempDir(),
-		EnsureBridge: fakeEnsureBridge,
-		// What Config.applyDefaults sets. Tests that leave ApplyTunnel nil
-		// reach the real systemctl, which fails with tunnel.ErrRestart on
-		// macOS/CI -- the failure mode the callers must tolerate.
+		Store:            openTestStore(t),
+		Runtime:          rt,
+		Checker:          chk,
+		DataDir:          t.TempDir(),
+		LogDir:           t.TempDir(),
+		EnsureBridge:     fakeEnsureBridge,
+		ApplyTunnel:      writeTunnelOnly,
 		TunnelConnectors: []tunnel.Connector{{Unit: "cloudflared"}},
 	}
 }
@@ -491,57 +489,52 @@ func TestWatchMachineDeletesRowWhenProcessExits(t *testing.T) {
 		t.Fatalf("deploy: %v", err)
 	}
 
+	// The watcher refreshes ingress and then releases the stopped row
+	// under tunnelMu. Observe that boundary instead of polling SQLite.
+	d.TunnelID = "test-tunnel"
+	d.TunnelConfig = filepath.Join(d.DataDir, "routes.yml")
+	applied := make(chan struct{})
+	d.ApplyTunnel = func(string, []byte) error {
+		close(applied)
+		return nil
+	}
 	close(waitCh)
+	select {
+	case <-applied:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("no route update after %s exited", id)
+	}
 
-	// watchMachine deletes the row outright rather than leaving it
-	// "stopped": this design only ever holds an IP against a live "running"
-	// row (see stopOldMachines/Deploy's own failure-cleanup paths), so a
-	// lingering "stopped" row would leak both the row and its IP on every
-	// unexpected exit.
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		if _, err := d.Store.Machine(id); err != nil {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("machine %s row never deleted after exit", id)
-		}
-		time.Sleep(5 * time.Millisecond)
+	d.tunnelMu.Lock()
+	defer d.tunnelMu.Unlock()
+	machines, err := d.Store.MachinesForApp("hello")
+	if err != nil || len(machines) != 0 {
+		t.Fatalf("expected row and IP to be released, got %+v, %v", machines, err)
 	}
 }
 
 func TestWatchMachineNoopsWhenRowDeletedBeforeExit(t *testing.T) {
-	waitCh := make(chan error, 1)
-	rt := &fakeRuntime{waitCh: waitCh}
-	d := testDeployer(t, rt, &fakeChecker{healthy: true})
-	cfg := baseConfig("hello")
-
-	id, err := d.Deploy(context.Background(), cfg, "img:1", nil)
-	if err != nil {
-		t.Fatalf("deploy: %v", err)
-	}
-
-	// Simulate the row already having been superseded (e.g. by
-	// stopOldMachines from a later deploy) before this machine's process
-	// actually exits.
+	d := testDeployer(t, &fakeRuntime{}, &fakeChecker{healthy: true})
+	id := insertRunningMachine(t, d, "hello", 42)
 	if err := d.Store.DeleteMachine(id); err != nil {
-		t.Fatalf("delete machine: %v", err)
+		t.Fatal(err)
 	}
-	close(waitCh)
 
-	// watchMachine must neither panic nor resurrect the deleted row.
-	deadline := time.Now().Add(200 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if _, err := d.Store.Machine(id); err == nil {
-		t.Fatal("want machine to stay deleted")
+	// Run the watcher synchronously with an already-completed handle.
+	// Simulate a delete winning the race with an old VM exit.
+	h := &machineHandle{Handle: &fakeHandle{pid: 42}, done: make(chan struct{})}
+	close(h.done)
+	d.watchMachine(id, h)
+
+	machines, err := d.Store.MachinesForApp("hello")
+	if err != nil || len(machines) != 0 {
+		t.Fatalf("watcher resurrected a deleted machine: %+v, %v", machines, err)
 	}
 }
 
-// --- Restart: reboot from latest release, no rebuild -----------------------
+// --- Restart: reboot from active release, no rebuild -----------------------
 
-func TestRestartBootsFreshMachineFromLatestReleaseAndSupersedesOld(t *testing.T) {
+func TestRestartBootsFreshMachineFromActiveReleaseAndSupersedesOld(t *testing.T) {
 	rt := &fakeRuntime{}
 	d := testDeployer(t, rt, &fakeChecker{healthy: true})
 	cfg := baseConfig("hello")
@@ -589,7 +582,7 @@ func TestRestartErrorsWhenAppHasNoRelease(t *testing.T) {
 	}
 }
 
-// --- Scale: resize VM and reboot from latest release ------------------------
+// --- Scale: resize VM and reboot from active release ------------------------
 
 func TestScaleUpdatesVMSizeBootsFreshMachineAndSupersedesOld(t *testing.T) {
 	rt := &fakeRuntime{}
@@ -815,39 +808,49 @@ func TestDeployRoutesTunnelToNewMachineBeforeStoppingOld(t *testing.T) {
 	}
 }
 
-// If cloudflared fails to reload, it keeps serving the previous ingress,
-// which points at the old machine; stopping it would take the app offline.
+// A partially applied ingress must be restored before discarding the candidate.
 func TestDeployKeepsOldMachineWhenTunnelReloadFails(t *testing.T) {
 	d := testDeployer(t, &fakeRuntime{}, &fakeChecker{healthy: true})
 	d.Domain = "example.com"
 	d.TunnelID = "tid"
 	d.TunnelConfig = filepath.Join(t.TempDir(), "config.yml")
-	d.ApplyTunnel = func(path string, data []byte) error {
-		if err := writeTunnelOnly(path, data); err != nil {
-			return err
-		}
-		return fmt.Errorf("%w: boom", tunnel.ErrRestart)
-	}
-
 	cfg := baseConfig("hello")
 	cfg.Services = []appconfig.Service{{InternalPort: 8080}}
 	oldID, err := d.Deploy(context.Background(), cfg, "img:1", nil)
 	if err != nil {
-		t.Fatalf("first deploy: %v", err)
+		t.Fatal(err)
 	}
-	var out strings.Builder
-	newID, err := d.Deploy(context.Background(), cfg, "img:2", func(s string) { out.WriteString(s) })
-	if err != nil {
-		t.Fatalf("second deploy should succeed with a warning, got: %v", err)
-	}
-	if !strings.Contains(out.String(), "warning: tunnel restart failed") {
-		t.Fatalf("want a tunnel warning in the stream, got:\n%s", out.String())
-	}
-	for _, id := range []string{oldID, newID} {
-		m, err := d.Store.Machine(id)
-		if err != nil || m.State != "running" {
-			t.Fatalf("machine %s: state=%q err=%v, want running", id, m.State, err)
+	before := readTunnel(t, d.TunnelConfig)
+	var attempts int
+	d.ApplyTunnel = func(path string, data []byte) error {
+		attempts++
+		if err := writeTunnelOnly(path, data); err != nil {
+			return err
 		}
+		if attempts == 1 {
+			if !strings.Contains(string(data), ":9090") {
+				t.Errorf("candidate route missing: %s", data)
+			}
+			return fmt.Errorf("%w: boom", tunnel.ErrRestart)
+		}
+		return nil
+	}
+	cfg.Services[0].InternalPort = 9090
+	var out strings.Builder
+	_, err = d.Deploy(context.Background(), cfg, "img:2", func(s string) { out.WriteString(s) })
+	if !errors.Is(err, tunnel.ErrRestart) || strings.Contains(out.String(), "ok ") {
+		t.Fatalf("unexpected outcome: %v, progress %q", err, out.String())
+	}
+	if attempts != 2 || readTunnel(t, d.TunnelConfig) != before {
+		t.Fatalf("previous routes were not restored after %d attempts", attempts)
+	}
+	machines, err := d.Store.MachinesForApp("hello")
+	if err != nil || len(machines) != 1 || machines[0].ID != oldID || machines[0].State != "running" {
+		t.Fatalf("expected original machine only, got %+v, %v", machines, err)
+	}
+	rel, active, err := d.activeDeployment("hello")
+	if err != nil || rel.Image != "img:1" || active.Services[0].InternalPort != 8080 {
+		t.Fatalf("unexpected active deployment: %+v %+v %v", rel, active, err)
 	}
 }
 
@@ -1058,8 +1061,8 @@ func TestReconcileDoesNotRunReleaseCommand(t *testing.T) {
 	if _, err := deployer.Store.AllocAndInsertMachine(id, cfg.App, releaseID, "oak-abcdef01", 0); err != nil {
 		t.Fatalf("alloc and insert machine: %v", err)
 	}
-	if err := deployer.Store.SetMachineState(id, "running", 1234); err != nil {
-		t.Fatalf("set machine state: %v", err)
+	if err := deployer.Store.Promote(cfg.App, releaseID, string(configJSON), id, 1234); err != nil {
+		t.Fatalf("promote release: %v", err)
 	}
 	m, err := deployer.Store.Machine(id)
 	if err != nil {

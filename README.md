@@ -18,8 +18,9 @@ oak ssh myapp       # shell into the running microVM
 - **Firecracker microVMs**, not containers — real kernel isolation per app.
 - **`oak.toml` manifests** in the spirit of `fly.toml`: image or Dockerfile,
   env, ports, health checks, volumes, VM size, custom domains.
-- **Zero-downtime deploys**: a new machine boots and passes its health check
-  before traffic cuts over.
+- **Health-gated deploys** keep the old VM online while a new VM boots on
+  independent disks. Reusing a writable root disk or volume requires a
+  controlled stop, so plan for downtime on restart, resize and volume reuse.
 - **Cloudflare Tunnel ingress** — no ports open to the internet; every app gets
   `‹app›.‹your-domain›` plus any custom domains you list.
 - **Custom domains and DNS from the panel**: add a domain to an app and `oakd`
@@ -172,8 +173,25 @@ holds your API token and lives only on the box.
 ```sh
 make build   # build oak, oakd, oak-init (Linux) + oak-darwin
 make test    # go test ./...
+make ci      # run the same checks as the GitHub Actions test job
 make install BOX=oak@your-box   # build + deploy to a box over SSH
 ```
+
+`make ci` checks gofmt, module consistency, dependency integrity and vet.
+It shuffles the tests in each package and runs them with the race detector
+enabled, then builds all three Linux/amd64 binaries with CGO disabled
+in a temporary directory. It never installs binaries or restarts services.
+Use the seed reported by a failing package to replay its order, for example
+`go test -race -count=1 -shuffle=42 ./internal/daemon`.
+
+The CLI tests run a subprocess against a local HTTP server. The daemon
+integration tests exercise the Unix socket, SQLite, concurrent deploys and
+owner isolation with simulated Docker, VMs and tunnel activation. The full
+CLI → Phoenix → oakd test runs from the private panel checkout with
+`./scripts/e2e.sh ../oakberryio`. Public pull requests need no panel access.
+
+The `test` job runs on pull requests to `main`, pushes to `main`, merge groups
+and manual runs. Require `test` in the branch rules to block failing merges.
 
 ## Docs
 

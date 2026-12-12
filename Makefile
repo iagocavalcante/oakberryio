@@ -4,7 +4,7 @@ BOX ?=
 # VERSION is embedded in the oak CLI via -X main.version (see cmd/oak/main.go).
 VERSION := $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 
-.PHONY: build install test usb clean
+.PHONY: build install test check test-race check-linux ci usb clean
 
 build:
 	mkdir -p bin
@@ -30,6 +30,22 @@ install: build
 
 test:
 	go test ./...
+
+check:
+	@files=$$(gofmt -l .) || exit 1; if test -n "$$files"; then echo "$$files"; exit 1; fi
+	go mod tidy -diff
+	go mod verify
+	go vet ./...
+
+test-race:
+	go test -race -shuffle=on -count=1 -timeout=5m ./...
+
+check-linux:
+	@set -eu; out=$$(mktemp -d); trap 'rm -rf "$$out"' EXIT; \
+	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o "$$out/" ./cmd/oak ./cmd/oakd ./cmd/oak-init; \
+	for bin in oak oakd oak-init; do test -x "$$out/$$bin"; done
+
+ci: check test-race check-linux
 
 usb:
 	./scripts/make-usb.sh

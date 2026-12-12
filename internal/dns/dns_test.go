@@ -3,7 +3,6 @@ package dns
 import (
 	"net"
 	"testing"
-	"time"
 
 	"github.com/miekg/dns"
 )
@@ -100,9 +99,6 @@ func TestOtherZonesForwardUpstream(t *testing.T) {
 	}
 	addr := startServer(t, srv)
 
-	// Give the upstream listener a moment to be ready to serve.
-	time.Sleep(50 * time.Millisecond)
-
 	c := new(dns.Client)
 	m := new(dns.Msg)
 	m.SetQuestion("example.com.", dns.TypeA)
@@ -148,9 +144,9 @@ func TestMultipleQuestionsIsFormatError(t *testing.T) {
 // is what lets a daemon-level Resolve scope its answer to the tenant
 // subnet a query arrived from.
 func TestResolvePassesRequesterSourceIP(t *testing.T) {
-	var gotSrcIP net.IP
+	observed := make(chan net.IP, 1)
 	srv := &Server{Resolve: func(app string, srcIP net.IP) []net.IP {
-		gotSrcIP = srcIP
+		observed <- append(net.IP(nil), srcIP...)
 		return []net.IP{net.ParseIP("10.200.0.7")}
 	}}
 	addr := startServer(t, srv)
@@ -162,8 +158,15 @@ func TestResolvePassesRequesterSourceIP(t *testing.T) {
 		t.Fatalf("exchange: %v", err)
 	}
 
-	if gotSrcIP == nil || !gotSrcIP.Equal(net.ParseIP("127.0.0.1")) {
-		t.Fatalf("srcIP = %v, want 127.0.0.1 (the test client's loopback address)", gotSrcIP)
+	// A completed UDP round trip doesn't synchronize access to Go memory.
+	// The resolver sends its observation before replying to the client.
+	select {
+	case got := <-observed:
+		if !got.Equal(net.ParseIP("127.0.0.1")) {
+			t.Fatalf("requester IP = %v, want 127.0.0.1", got)
+		}
+	default:
+		t.Fatal("DNS server replied without calling Resolve")
 	}
 }
 

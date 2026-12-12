@@ -19,6 +19,15 @@ Two features make a stateful database viable as a regular oak app:
   Firecracker vsock device, not the network) for `psql` or anything else
   that needs to reach `localhost:5432` from inside the box.
 
+## Before a redeploy
+
+Plan a maintenance window for this database. Oak stops the current VM
+before attaching its writable volume to the replacement. If startup fails,
+Oak attempts to boot the previous release after confirming that the new
+writer has stopped. This cannot undo writes, database upgrades or schema
+changes. Verify a restorable backup and check data format compatibility
+before changing Postgres versions.
+
 ## The PGDATA gotcha
 
 `examples/postgres/oak.toml` sets:

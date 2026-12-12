@@ -5,12 +5,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 )
 
 // Machine mirrors internal/store.Machine's JSON encoding (that struct has no
@@ -43,10 +45,16 @@ func NewClient() (*Client, error) {
 	return &Client{Transport: t}, nil
 }
 
-// httpError formats a non-2xx response as an error, including the body.
+type httpStatusError struct {
+	code int
+	error
+}
+
+// httpError retains the status code so callers can distinguish an outage
+// from a denied request without inspecting the response text.
 func httpError(resp *http.Response) error {
 	body, _ := io.ReadAll(resp.Body)
-	return fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(body)))
+	return &httpStatusError{resp.StatusCode, fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(body)))}
 }
 
 // Deploy posts a deploy request for app and streams the response's progress
@@ -68,23 +76,7 @@ func (c *Client) Deploy(ctx context.Context, app, image, tomlText string, out io
 	if err != nil {
 		return err
 	}
-	resp, err := c.Do(req)
-	if err != nil {
-		return fmt.Errorf("deploy request: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("deploy: %w", httpError(resp))
-	}
-
-	var lastLine string
-	scanner := bufio.NewScanner(resp.Body)
-	for scanner.Scan() {
-		line := scanner.Text()
-		fmt.Fprintln(out, line)
-		lastLine = line
-	}
-	return streamOutcome("deploy", lastLine, scanner.Err())
+	return c.streamProgress(req, "deploy", app, out)
 }
 
 // BuildRemote posts contextTar (a tar of the build context) to oakd's
@@ -136,13 +128,13 @@ func (c *Client) BuildRemote(ctx context.Context, app, dockerfile string, buildA
 		return "", fmt.Errorf("%s", lastLine)
 	}
 	image, ok := strings.CutPrefix(lastLine, "image ")
-	if !ok {
+	if !ok || strings.TrimSpace(image) != image || len(strings.Fields(image)) != 1 {
 		return "", fmt.Errorf("build %s: unexpected final line %q", app, lastLine)
 	}
 	return image, nil
 }
 
-// Restart reboots app from its latest release with no rebuild, streaming
+// Restart reboots app from its active release with no rebuild, streaming
 // progress to out exactly like Deploy (see its doc comment for the wire
 // contract).
 func (c *Client) Restart(ctx context.Context, app string, out io.Writer) error {
@@ -171,17 +163,15 @@ func (c *Client) Scale(ctx context.Context, app string, memoryMB, cpus int, out 
 	return c.streamProgress(req, "scale", app, out)
 }
 
-// streamProgress sends req and streams its response body to out line by
-// line, exactly like Deploy: the HTTP status is always 200 once streaming
-// starts, and the real outcome is the final line ("ok <machine-id>" or
-// "error: <message>").
+// streamProgress sends the mutation once. Reloading the tunnel may break
+// the stream between "pending <id>" and the final confirmation.
 func (c *Client) streamProgress(req *http.Request, verb, app string, out io.Writer) error {
 	resp, err := c.Do(req)
 	if err != nil {
 		return fmt.Errorf("%s request: %w", verb, err)
 	}
-	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		defer resp.Body.Close()
 		return fmt.Errorf("%s %s: %w", verb, app, httpError(resp))
 	}
 
@@ -190,28 +180,89 @@ func (c *Client) streamProgress(req *http.Request, verb, app string, out io.Writ
 	for scanner.Scan() {
 		line := scanner.Text()
 		fmt.Fprintln(out, line)
-		lastLine = line
+		// A failure can be followed by arbitrary guest logs.
+		if !strings.HasPrefix(lastLine, "error:") {
+			lastLine = line
+		}
+	}
+	resp.Body.Close()
+	if id, ok := strings.CutPrefix(lastLine, "pending "); ok && strings.TrimSpace(id) == id && len(strings.Fields(id)) == 1 {
+		if err := c.confirmPending(req.Context(), app, id); err != nil {
+			return fmt.Errorf("%s %s: cannot confirm machine %s, check app status before retrying: %w", verb, app, id, err)
+		}
+		fmt.Fprintln(out, "ok", id)
+		return nil
 	}
 	return streamOutcome(verb, lastLine, scanner.Err())
 }
 
-// streamOutcome turns the last line of a progress stream plus the read
-// error, if any, into the command's result. oakd writes "ok <machine-id>"
-// the moment a deploy/restart/scale has cut over and only then restarts
-// cloudflared, which resets every tunnelled connection -- including this
-// stream when oak talks to the box remotely. So a read error after "ok" is
-// the expected shape of a successful remote deploy, not a failure.
+// confirmPending only reads status. A promotion may briefly leave the
+// previous machine running while oakd drains it.
+func (c *Client) confirmPending(ctx context.Context, app, id string) error {
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	for ctx.Err() == nil {
+		attempt, stop := context.WithTimeout(ctx, 10*time.Second)
+		machines, err := c.Machines(attempt, app)
+		stop()
+		if err == nil {
+			var candidate Machine
+			running := 0
+			for _, m := range machines {
+				if m.App != app {
+					return fmt.Errorf("unexpected app %q in machine list", m.App)
+				}
+				if m.ID == id {
+					candidate = m
+				}
+				if m.State == "running" {
+					running++
+				}
+			}
+			switch {
+			case candidate.ID == "":
+				return errors.New("machine not found")
+			case candidate.State == "running" && candidate.PID > 0:
+				if running == 1 {
+					return nil
+				}
+			case candidate.State != "starting":
+				return fmt.Errorf("machine state %q, pid %d", candidate.State, candidate.PID)
+			}
+		} else if !retryMachineStatus(err) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+	return ctx.Err()
+}
+
+func retryMachineStatus(err error) bool {
+	var status *httpStatusError
+	if errors.As(err, &status) {
+		return status.code >= 500 || status.code == http.StatusRequestTimeout || status.code == http.StatusTooManyRequests
+	}
+	var network net.Error
+	return errors.As(err, &network) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+// A dropped connection before the final marker leaves the result unknown.
+// Do not retry automatically: a release command might already have run.
 func streamOutcome(verb, lastLine string, readErr error) error {
-	if strings.HasPrefix(lastLine, "ok ") {
+	if id, ok := strings.CutPrefix(lastLine, "ok "); ok && len(strings.Fields(id)) == 1 {
 		return nil
 	}
-	if readErr != nil {
-		return fmt.Errorf("read %s stream: %w", verb, readErr)
-	}
 	if strings.HasPrefix(lastLine, "error:") {
-		return fmt.Errorf("%s", lastLine)
+		return errors.New(lastLine)
 	}
-	return nil
+	if readErr != nil {
+		return fmt.Errorf("read %s stream, outcome unknown, check app status before retrying: %w", verb, readErr)
+	}
+	return fmt.Errorf("%s stream ended without confirmation, check app status before retrying", verb)
 }
 
 // Destroy tears down app entirely: its machines, all its rows, its on-disk

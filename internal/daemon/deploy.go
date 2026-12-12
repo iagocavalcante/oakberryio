@@ -75,7 +75,7 @@ func vsockSocketPath(socketDir, id string) string {
 }
 
 // subnetForApp resolves app's tenant subnet index from its recorded owner
-// (apps.owner, set at create time by UpsertAppWithOwner), allocating a new
+// (apps.owner, set at create time by ReserveApp), allocating a new
 // subnet the first time that owner deploys anything. Every place that boots
 // a machine (bootFromRelease, runReleaseCommand, reconcileOne) calls this
 // so the same owner always lands on the same bridge.
@@ -173,30 +173,20 @@ type Deployer struct {
 	// set, watchMachine leaves each machine's row 'running' instead of
 	// deleting it on the exit StopAll triggers, so a graceful `systemctl
 	// restart oakd` recovers exactly like a crash does: Reconcile restarts
-	// every 'running' row on the next start.
+	// the approved VM for each app on the next start.
 	shuttingDown atomic.Bool
 
-	mu         sync.Mutex
-	handles    map[string]Handle
-	appConfigs map[string]*appconfig.Config
+	mu      sync.Mutex
+	handles map[string]*machineHandle
 
-	// tunnelMu serializes applyTunnel end to end (read running machines,
-	// render, write the file, restart cloudflared). Deploy, Reconcile and
-	// watchMachine (from its own goroutine, on any machine's exit) can all
-	// call it concurrently; without this, two callers' writeAtomic calls
-	// race on the same "<path>.tmp" and two "systemctl restart cloudflared"
-	// runs race with each other. Deliberately a separate lock from mu:
-	// applyTunnel calls appConfig, which takes mu itself, and holding one
-	// lock while blocking to acquire the other would risk deadlock if any
-	// future caller ever took them in the opposite order.
+	// Serialize promotion with every tunnel refresh. Never hold mu or a
+	// database transaction while waiting for a connector to restart.
 	tunnelMu sync.Mutex
 }
 
-// Deploy runs one deploy of image for the app described by cfg: it builds
-// and boots a new machine, health-checks it, and on success stops the app's
-// previous machines and re-renders the tunnel config. On any failure the new
-// machine is torn down and its DB row removed (IPs are only ever held by
-// live machine rows in this design) so nothing is left half-provisioned.
+// Deploy prepares a new release without changing the approved deployment.
+// A rejected candidate is stopped and its IP released once both shutdown
+// and withdrawal from ingress have been confirmed.
 //
 // progress, if non-nil, is called with human-readable lines as the deploy
 // proceeds (e.g. for streaming to an HTTP client). It is a per-call
@@ -213,14 +203,9 @@ func (d *Deployer) deploy(ctx context.Context, cfg *appconfig.Config, image, own
 		}
 	}
 
-	configJSON, err := json.Marshal(cfg)
-	if err != nil {
-		return "", fmt.Errorf("marshal config for %s: %w", cfg.App, err)
+	if err := d.Store.ReserveApp(cfg.App, owner); err != nil {
+		return "", err
 	}
-	if err := d.Store.UpsertAppWithOwner(cfg.App, string(configJSON), owner); err != nil {
-		return "", fmt.Errorf("upsert app %s: %w", cfg.App, err)
-	}
-	d.cacheConfig(cfg.App, cfg)
 
 	emit("building rootfs...\n")
 	// ponytail: old rootfs images under <DataDir>/images/<app>/ from previous
@@ -281,17 +266,9 @@ func (d *Deployer) deploy(ctx context.Context, cfg *appconfig.Config, image, own
 //   - its guest argv is overridden to run the release command through a
 //     shell (["/bin/sh", "-lc", cmd]) instead of the image's own
 //     entrypoint/cmd, so pipes/args/&& in the configured command work;
-//   - it gets a real machine id/IP/tap, allocated exactly like
-//     bootFromRelease does, so it can boot and reach the network, but its
-//     store row is deleted here before returning (success or failure) --
-//     IPs in this design are only ever held by live rows, see
-//     stopOldMachines -- and it is never transitioned to "running", so
-//     RunningMachines/applyTunnel/stopOldMachines never see it as a serving
-//     machine;
-//   - its Handle is kept in a local variable only, never registered via
-//     setHandle/watchMachine: nothing else (Destroy, stopOldMachines, the
-//     ssh bridge) can look it up or race with it, and this function itself
-//     is the sole owner of stopping it.
+//   - its machine row reserves a real IP and its handle claims the
+//     writable rootfs, but it never becomes active or receives traffic.
+//     The serving VM may reuse the rootfs only after the release job exits.
 //
 // The Firecracker VMM's own exit doesn't carry the guest child's exit
 // status, so this reads it back from the guest's serial console log via the
@@ -301,7 +278,7 @@ func (d *Deployer) deploy(ctx context.Context, cfg *appconfig.Config, image, own
 // one codebase. Exit 0 is success; anything else, or the marker never
 // appearing at all (e.g. the guest crashed first), fails with the release
 // command and the log tail attached.
-func (d *Deployer) runReleaseCommand(ctx context.Context, cfg *appconfig.Config, rel store.Release, progress func(string)) error {
+func (d *Deployer) runReleaseCommand(ctx context.Context, cfg *appconfig.Config, rel store.Release, progress func(string)) (err error) {
 	emit := func(msg string) {
 		if progress != nil {
 			progress(msg)
@@ -333,14 +310,8 @@ func (d *Deployer) runReleaseCommand(ctx context.Context, cfg *appconfig.Config,
 	if err != nil {
 		return fmt.Errorf("alloc ip and insert release machine %s: %w", id, err)
 	}
-	// This row must never outlive this function: it's deliberately never
-	// marked "running" (see the doc comment above), so nothing else --
-	// unlike a real machine's stopOldMachines/watchMachine -- will ever
-	// delete it or free its IP on our behalf.
 	defer func() {
-		if err := d.Store.DeleteMachine(id); err != nil {
-			log.Printf("oakd: delete release machine %s for %s: %v", id, cfg.App, err)
-		}
+		err = errors.Join(err, d.abortBoot(context.WithoutCancel(ctx), id, nil, false))
 	}()
 
 	mac, err := vm.MACFromIP(ip)
@@ -396,20 +367,14 @@ func (d *Deployer) runReleaseCommand(ctx context.Context, cfg *appconfig.Config,
 		return fmt.Errorf("remove stale vsock socket for %s: %w", id, err)
 	}
 
-	// Same BaseCtx reasoning as bootFromRelease: the VMM must outlive the
-	// caller's per-request ctx, or it dies the instant an HTTP handler
-	// returns.
-	handle, err := d.Runtime.Start(context.WithoutCancel(d.baseCtx()), spec, guest)
+	disks, err := writableDisks(spec)
+	if err != nil {
+		return fmt.Errorf("release command disks: %w", err)
+	}
+	handle, err := d.startMachine(spec, guest, disks)
 	if err != nil {
 		return fmt.Errorf("start release machine: %w", err)
 	}
-	// Deliberately no setHandle/watchMachine (see doc comment): this
-	// function is the sole owner of this handle's lifecycle. Stop is
-	// best-effort and idempotent-in-effect with the VM already having
-	// powered itself off in the success path below.
-	defer func() {
-		_ = handle.Stop(context.WithoutCancel(d.baseCtx()))
-	}()
 
 	if err := handle.Wait(ctx); err != nil {
 		return fmt.Errorf("release command %q: wait for machine: %w\n--- last 50 lines of %s ---\n%s",
@@ -451,11 +416,11 @@ func (d *Deployer) runReleaseCommand(ctx context.Context, cfg *appconfig.Config,
 // release), boots it, health-gates the cutover, and on success stops the
 // app's previous machines and re-renders the tunnel config. Deploy calls
 // this right after inserting a brand new release; Restart and Scale call it
-// with the app's existing latest release to reboot without a rebuild.
+// with the app's active release to reboot without a rebuild.
 //
-// On any failure the new machine is torn down and its DB row removed, same
-// as Deploy's original inline failure-cleanup paths.
-func (d *Deployer) bootFromRelease(ctx context.Context, cfg *appconfig.Config, rel store.Release, progress func(string)) (string, error) {
+// Before promotion, failure tears down the candidate and reboots any
+// displaced writer. Its IP stays reserved if ingress rollback is uncertain.
+func (d *Deployer) bootFromRelease(ctx context.Context, cfg *appconfig.Config, rel store.Release, progress func(string)) (machineID string, err error) {
 	emit := func(msg string) {
 		if progress != nil {
 			progress(msg)
@@ -495,6 +460,14 @@ func (d *Deployer) bootFromRelease(ctx context.Context, cfg *appconfig.Config, r
 	if err != nil {
 		return "", fmt.Errorf("alloc ip and insert machine %s: %w", id, err)
 	}
+	promoted := false
+	var displaced *store.Machine
+	defer func() {
+		if !promoted {
+			err = errors.Join(err, d.abortBoot(context.WithoutCancel(ctx), id, displaced, errors.Is(err, errTunnelUncertain)))
+		}
+	}()
+
 	mac, err := vm.MACFromIP(ip)
 	if err != nil {
 		return "", fmt.Errorf("mac from ip %s: %w", ip, err)
@@ -552,129 +525,75 @@ func (d *Deployer) bootFromRelease(ctx context.Context, cfg *appconfig.Config, r
 		return "", fmt.Errorf("remove stale vsock socket for %s: %w", id, err)
 	}
 
-	emit("starting machine...\n")
-	// Runtime.Start's context must outlive this call: firecracker-go-sdk
-	// runs the VMM under exec.CommandContext, which kills the process the
-	// instant its context is cancelled, and ctx here is the caller's
-	// per-request context (cancelled once the deploy HTTP handler returns).
-	// See BaseCtx's doc comment.
-	handle, err := d.Runtime.Start(context.WithoutCancel(d.baseCtx()), spec, guest)
+	disks, err := writableDisks(spec)
 	if err != nil {
-		_ = d.Store.SetMachineState(id, "failed", 0)
-		_ = d.Store.DeleteMachine(id)
+		return "", fmt.Errorf("writable disks: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	displaced, err = d.stopDiskOwner(context.WithoutCancel(ctx), cfg.App, disks, emit)
+	if err != nil {
+		return "", err
+	}
+
+	emit("starting machine...\n")
+	handle, err := d.startMachine(spec, guest, disks)
+	if err != nil {
 		return "", fmt.Errorf("start machine: %w", err)
 	}
-	d.setHandle(id, handle)
 
 	if len(cfg.Services) > 0 {
 		emit("waiting for health check...\n")
 	}
 	if err := d.awaitHealthy(ctx, cfg, ip, emit); err != nil {
-		_ = handle.Stop(ctx)
-		d.removeHandle(id)
-		_ = d.Store.SetMachineState(id, "failed", 0)
-		_ = d.Store.DeleteMachine(id)
 		return "", fmt.Errorf("%w\n--- last 50 lines of %s ---\n%s", err, logPath, readLastLines(logPath, 50))
 	}
 
-	if err := d.Store.SetMachineState(id, "running", handle.PID()); err != nil {
-		return "", fmt.Errorf("mark machine %s running: %w", id, err)
+	// A remote client can recover a dropped progress stream by checking
+	// this exact ID. A pending marker never indicates success.
+	emit(fmt.Sprintf("pending %s\n", id))
+	if err := d.promote(cfg, rel, id, handle); err != nil {
+		return "", fmt.Errorf("promote machine %s: %w", id, err)
 	}
+	promoted = true
 	go d.watchMachine(id, handle)
 
-	// Cutover order: route traffic to the new machine, then stop the old
-	// ones. Both are "running" in between; applyTunnel routes each app to
-	// its newest running machine only, so the ingress never points at a
-	// machine that is about to go away.
-	//
-	// "ok" is the outcome line the CLI keys on (see internal/cli's stream
-	// readers), and it must go out *before* applyTunnel. Applying the
-	// ingress restarts cloudflared, which drops every connection through
-	// the tunnel -- including this very progress stream when the client is
-	// remote (`oak deploy` from CI). A client that has already seen "ok"
-	// treats that reset as success.
-	emit(fmt.Sprintf("ok %s\n", id))
-
-	if err := d.applyTunnel(ctx); err != nil {
-		// cloudflared is still serving its previous ingress, which points
-		// at the old machines, so they stay up: stopping them now would
-		// take the app offline. The next deploy (or restart) supersedes
-		// them, and its own stopOldMachines stops every older machine.
-		if errors.Is(err, tunnel.ErrRestart) {
-			// The new config is on disk; cloudflared just didn't reload
-			// it. The new machine is healthy, so this is a warning, not a
-			// failed deploy.
-			emit(fmt.Sprintf("warning: tunnel restart failed: %v; previous machines left running until cloudflared reloads\n", err))
-			return id, nil
-		}
-		return id, fmt.Errorf("apply tunnel config: %w", err)
-	}
-
-	// The stream may already be gone (see "ok" above), which cancels ctx;
-	// stopping the old machines must still be a clean shutdown, not a
-	// cancelled one that falls through to a force kill.
+	// Even a disconnected client needs the old VM retired after cutover.
 	if err := d.stopOldMachines(context.WithoutCancel(ctx), cfg.App, id); err != nil {
-		return id, fmt.Errorf("stop previous machines for %s: %w", cfg.App, err)
+		return id, fmt.Errorf("machine %s is active, failed to stop previous machines for %s: %w", id, cfg.App, err)
 	}
-
+	emit(fmt.Sprintf("ok %s\n", id))
 	return id, nil
 }
 
-// Restart reboots app from its latest release with no rebuild: it loads the
-// app's stored config and boots a fresh machine from the newest release row
-// via bootFromRelease, which health-gates the cutover exactly like Deploy.
-// Errors if the app has no release yet.
+// Restart boots the last approved release, even after a rejected deploy.
 func (d *Deployer) Restart(ctx context.Context, app string, progress func(string)) (string, error) {
-	cfg, err := d.appConfig(app)
-	if err != nil {
-		return "", err
-	}
-	rel, err := d.Store.LatestRelease(app)
+	rel, cfg, err := d.activeDeployment(app)
 	if err != nil {
 		return "", fmt.Errorf("restart %s: %w", app, err)
 	}
 	return d.bootFromRelease(ctx, cfg, rel, progress)
 }
 
-// Scale updates app's VM size (memory and/or CPU count) and reboots it from
-// its latest release so the new machine picks up the change. A zero
-// memoryMB or cpus leaves that field unchanged; callers (handleScale, the
-// CLI) are responsible for rejecting a request where both are zero.
+// Scale stages the new VM size against the active release. A failed
+// cutover leaves the previously approved size intact.
 func (d *Deployer) Scale(ctx context.Context, app string, memoryMB, cpus int, progress func(string)) (string, error) {
-	cfg, err := d.appConfig(app)
-	if err != nil {
-		return "", err
-	}
-	// Copy rather than mutate the (possibly cached) *appconfig.Config
-	// appConfig returned: if UpsertApp below fails, the in-memory cache must
-	// not have already been updated to a size that was never persisted.
-	scaled := *cfg
-	if memoryMB != 0 {
-		scaled.VM.MemoryMB = memoryMB
-	}
-	if cpus != 0 {
-		scaled.VM.CPUs = cpus
-	}
-
-	configJSON, err := json.Marshal(&scaled)
-	if err != nil {
-		return "", fmt.Errorf("marshal config for %s: %w", app, err)
-	}
-	if err := d.Store.UpsertApp(app, string(configJSON)); err != nil {
-		return "", fmt.Errorf("upsert app %s: %w", app, err)
-	}
-	d.cacheConfig(app, &scaled)
-
-	rel, err := d.Store.LatestRelease(app)
+	rel, cfg, err := d.activeDeployment(app)
 	if err != nil {
 		return "", fmt.Errorf("scale %s: %w", app, err)
 	}
-	return d.bootFromRelease(ctx, &scaled, rel, progress)
+	if memoryMB != 0 {
+		cfg.VM.MemoryMB = memoryMB
+	}
+	if cpus != 0 {
+		cfg.VM.CPUs = cpus
+	}
+	return d.bootFromRelease(ctx, cfg, rel, progress)
 }
 
-// Destroy stops every machine for app, deletes all of its rows (machines,
-// then releases/secrets/volumes, then the app itself), removes its on-disk
-// artifacts, and re-renders the tunnel config so its route disappears.
+// Destroy stops app's VMs and removes the app from ingress before
+// deleting the release history, secrets, volumes and on-disk artifacts.
 // Machines are stopped and deleted first because both releases and machines
 // carry a foreign key on apps.name; deleting the app row before that would
 // fail (or, if it somehow succeeded, orphan those rows).
@@ -683,30 +602,18 @@ func (d *Deployer) Destroy(ctx context.Context, app string) error {
 	if err != nil {
 		return fmt.Errorf("list machines for %s: %w", app, err)
 	}
+	// Keep each stopped VM's IP reserved until all connectors have removed
+	// the app. A failed reload leaves a retryable destroy and intact data.
 	for _, m := range machines {
-		// Mark the row superseded before stopping it, so this machine's
-		// watchMachine goroutine sees it is no longer "running" when its
-		// process exits and leaves the row and the tunnel alone. Otherwise
-		// it re-applies the tunnel, restarting cloudflared a second time.
-		if err := d.Store.SetMachineState(m.ID, "stopped", 0); err != nil {
-			return fmt.Errorf("mark old machine %s stopped: %w", m.ID, err)
+		if err := d.stopTracked(ctx, m); err != nil {
+			return err
 		}
-		if handle := d.getHandle(m.ID); handle != nil {
-			_ = handle.Stop(ctx) // best-effort: still remove the DB row below either way
+		if err := d.retireMachine(m.ID); err != nil {
+			return err
 		}
-		// ponytail: as in stopOldMachines, a machine with no live handle
-		// (daemon restarted since it started, or a crash) leaves any
-		// underlying Firecracker process as an orphan; out of scope for v1
-		// per the design doc. The row is still deleted so the app delete
-		// below never trips the machines->apps foreign key.
-		if err := d.Store.DeleteMachine(m.ID); err != nil {
-			return fmt.Errorf("delete machine %s: %w", m.ID, err)
-		}
-		// Deleting the row before removing the handle (same order as
-		// stopOldMachines) means a concurrent watchMachine, once handle.Wait
-		// returns, finds the row already gone via Store.Machine and no-ops
-		// instead of racing this delete.
-		d.removeHandle(m.ID)
+	}
+	if err := d.applyTunnel(ctx); err != nil {
+		return fmt.Errorf("remove routes before destroying %s: %w", app, err)
 	}
 
 	if err := d.Store.DeleteReleasesForApp(app); err != nil {
@@ -732,10 +639,6 @@ func (d *Deployer) Destroy(ctx context.Context, app string) error {
 		return err
 	}
 
-	d.mu.Lock()
-	delete(d.appConfigs, app)
-	d.mu.Unlock()
-
 	// Remove on-disk artifacts. Registry blobs (<registry>/<app>:*) are left
 	// in place.
 	// ponytail: no registry GC here; add a sweep of the registry's blob
@@ -754,19 +657,15 @@ func (d *Deployer) Destroy(ctx context.Context, app string) error {
 		}
 	}
 
-	// Same ErrRestart carve-out as Deploy: the app and its rows/files are
-	// already fully gone at this point, so a cloudflared reload hiccup (the
-	// new config, minus this app's route, is already on disk) shouldn't be
-	// reported as a failed destroy. Destroy has no progress channel to warn
-	// on, so just log, matching watchMachine's own best-effort re-apply.
-	if err := d.applyTunnel(ctx); err != nil {
-		if errors.Is(err, tunnel.ErrRestart) {
-			log.Printf("oakd: tunnel restart failed after destroying %s: %v", app, err)
-			return nil
-		}
-		return fmt.Errorf("apply tunnel config: %w", err)
-	}
 	return nil
+}
+
+// Retire under the same lock as ingress snapshots and IP release. A render
+// already in progress may still contain this machine's address.
+func (d *Deployer) retireMachine(id string) error {
+	d.tunnelMu.Lock()
+	defer d.tunnelMu.Unlock()
+	return d.Store.SetMachineState(id, "stopped", 0)
 }
 
 // watchMachine blocks until handle's underlying process exits, then -- only
@@ -776,8 +675,12 @@ func (d *Deployer) Destroy(ctx context.Context, app string) error {
 // drops the in-memory handle, and best-effort re-renders the tunnel config
 // so the dead machine's route disappears. Runs for the lifetime of the
 // daemon process, hence BaseCtx rather than any per-call ctx.
-func (d *Deployer) watchMachine(id string, handle Handle) {
+func (d *Deployer) watchMachine(id string, handle *machineHandle) {
 	waitErr := handle.Wait(context.WithoutCancel(d.baseCtx()))
+	if !handle.unexpectedExit() {
+		return
+	}
+	d.removeHandle(id)
 
 	// If the daemon is shutting down, this exit was triggered by StopAll.
 	// Leave the row 'running' (and the tunnel untouched) so Reconcile brings
@@ -793,6 +696,14 @@ func (d *Deployer) watchMachine(id string, handle Handle) {
 		// deploy's cleanup) already deleted it. Nothing to reconcile.
 		return
 	}
+	// A candidate whose Stop failed was never promoted. Its IP can
+	// finally be released now that its exit has been observed.
+	if m.State == "starting" {
+		if err := d.Store.DeleteMachine(id); err != nil {
+			log.Printf("oakd: delete failed candidate %s: %v", id, err)
+		}
+		return
+	}
 	if m.State != "running" || int(m.PID) != handle.PID() {
 		// Superseded by a later deploy/reconcile before this exit was
 		// observed; that path owns the row now.
@@ -802,19 +713,9 @@ func (d *Deployer) watchMachine(id string, handle Handle) {
 	if waitErr != nil {
 		log.Printf("oakd: machine %s exited with error: %v", id, waitErr)
 	}
-	if err := d.Store.SetMachineState(id, "stopped", 0); err != nil {
+	if err := d.retireMachine(id); err != nil {
 		log.Printf("oakd: mark machine %s stopped after exit: %v", id, err)
-	}
-	d.removeHandle(id)
-	// Delete the row outright rather than leaving it "stopped": this design
-	// only ever holds an IP against a live "running" row (see
-	// stopOldMachines/Deploy's failure-cleanup paths, which do the same
-	// SetMachineState-then-DeleteMachine sequence), so leaving a "stopped"
-	// row behind would leak both the row and its IP on every unexpected
-	// exit. SetMachineState above still runs first so the transition is
-	// visible to anything racing to read the row in between.
-	if err := d.Store.DeleteMachine(id); err != nil {
-		log.Printf("oakd: delete machine %s after exit: %v", id, err)
+		return
 	}
 	if err := d.applyTunnel(context.WithoutCancel(d.baseCtx())); err != nil {
 		log.Printf("oakd: re-apply tunnel after machine %s exited: %v", id, err)
@@ -887,25 +788,13 @@ func (d *Deployer) stopOldMachines(ctx context.Context, app, newID string) error
 		if m.ID == newID || m.State != "running" {
 			continue
 		}
-		// Mark the row superseded before stopping it, so this machine's
-		// watchMachine goroutine sees it is no longer "running" when its
-		// process exits and leaves the row and the tunnel alone. Otherwise
-		// it re-applies the tunnel, restarting cloudflared a second time.
-		if err := d.Store.SetMachineState(m.ID, "stopped", 0); err != nil {
-			return fmt.Errorf("mark old machine %s stopped: %w", m.ID, err)
+		if err := d.stopTracked(ctx, m); err != nil {
+			return err
 		}
-		if handle := d.getHandle(m.ID); handle != nil {
-			_ = handle.Stop(ctx) // best-effort: still remove the DB row below either way
-		}
-		// ponytail: if there's no handle (daemon restarted since this
-		// machine was started and Reconcile hasn't run yet, or a crash),
-		// there's nothing to stop -- the underlying Firecracker process, if
-		// any, is an orphan. Out of scope for v1 per the design doc ("crash
-		// of oakd kills VMs"); the DB row is still deleted so the IP frees.
+		// Promotion already confirmed that all replicas switched away.
 		if err := d.Store.DeleteMachine(m.ID); err != nil {
-			return fmt.Errorf("delete old machine %s: %w", m.ID, err)
+			return err
 		}
-		d.removeHandle(m.ID)
 	}
 	return nil
 }
@@ -1001,38 +890,40 @@ func envSliceToMap(env []string) map[string]string {
 	return m
 }
 
-// applyTunnel re-renders and applies the cloudflared config from the
-// newest running machine of each app (during a deploy's cutover the new
-// and old machines are both running, and only the new one may take
-// traffic), plus any configured static
-// routes, plus the fixed route to oak's own API. A no-op when the tunnel
-// isn't configured (e.g. TunnelID unset in tests or before the operator has
-// run `cloudflared tunnel create`).
-func (d *Deployer) applyTunnel(ctx context.Context) error {
-	if d.TunnelID == "" || d.TunnelConfig == "" {
-		return nil
-	}
+// applyTunnel refreshes ingress exclusively from committed deployments.
+func (d *Deployer) applyTunnel(_ context.Context) error {
 	d.tunnelMu.Lock()
 	defer d.tunnelMu.Unlock()
+	return d.applyTunnelLocked(nil, nil)
+}
 
-	machines, err := d.Store.RunningMachines()
+// A candidate replaces exactly one app in this render. It remains in
+// 'starting' until both the connector reload and the database commit succeed.
+func (d *Deployer) applyTunnelLocked(candidate *store.Machine, proposed *appconfig.Config) error {
+	if d.TunnelID == "" || d.TunnelConfig == "" {
+		return d.Store.ReleaseStoppedMachines()
+	}
+	machines, err := d.Store.ActiveMachines()
 	if err != nil {
-		return fmt.Errorf("list running machines: %w", err)
+		return fmt.Errorf("list active machines: %w", err)
+	}
+	if candidate != nil {
+		machines = append([]store.Machine{*candidate}, machines...)
 	}
 
 	routes := make([]tunnel.Route, 0, len(machines)+1)
-	// RunningMachines is newest first, so the first machine seen for an app
-	// is the one that takes its traffic; any older one still running is
-	// mid-cutover and about to be stopped.
-	routed := map[string]bool{}
 	for _, m := range machines {
-		if routed[m.App] {
-			continue
-		}
-		routed[m.App] = true
-		cfg, err := d.appConfig(m.App)
-		if err != nil {
-			return fmt.Errorf("app config for %s: %w", m.App, err)
+		var cfg *appconfig.Config
+		if candidate != nil && m.App == candidate.App {
+			if m.ID != candidate.ID {
+				continue
+			}
+			cfg = proposed
+		} else {
+			cfg, err = d.appConfig(m.App)
+			if err != nil {
+				return fmt.Errorf("app config for %s: %w", m.App, err)
+			}
 		}
 		if len(cfg.Services) == 0 {
 			continue // nothing to route to without a declared service port
@@ -1074,51 +965,31 @@ func (d *Deployer) applyTunnel(ctx context.Context) error {
 			return tunnel.Apply(path, data, d.TunnelConnectors)
 		}
 	}
-	return apply(d.TunnelConfig, data)
+	if err := apply(d.TunnelConfig, data); err != nil {
+		return err
+	}
+	return d.Store.ReleaseStoppedMachines()
 }
 
-// appConfig returns app's parsed config, loading and caching it from the
-// store on first use. The cache also serves Reconcile, which runs before
-// any Deploy call has populated it for a given app.
+// Read committed configuration directly so a concurrent reader can never
+// overwrite a newer deployment with a cached value.
 func (d *Deployer) appConfig(app string) (*appconfig.Config, error) {
-	d.mu.Lock()
-	if cfg, ok := d.appConfigs[app]; ok {
-		d.mu.Unlock()
-		return cfg, nil
-	}
-	d.mu.Unlock()
-
 	raw, err := d.Store.AppConfig(app)
 	if err != nil {
 		return nil, fmt.Errorf("load app config %s: %w", app, err)
 	}
+	return decodeAppConfig(app, raw)
+}
+
+func decodeAppConfig(app, raw string) (*appconfig.Config, error) {
 	var cfg appconfig.Config
 	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
 		return nil, fmt.Errorf("decode app config %s: %w", app, err)
 	}
-	d.cacheConfig(app, &cfg)
 	return &cfg, nil
 }
 
-func (d *Deployer) cacheConfig(app string, cfg *appconfig.Config) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.appConfigs == nil {
-		d.appConfigs = make(map[string]*appconfig.Config)
-	}
-	d.appConfigs[app] = cfg
-}
-
-func (d *Deployer) setHandle(id string, h Handle) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.handles == nil {
-		d.handles = make(map[string]Handle)
-	}
-	d.handles[id] = h
-}
-
-func (d *Deployer) getHandle(id string) Handle {
+func (d *Deployer) getHandle(id string) *machineHandle {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.handles[id]
@@ -1150,6 +1021,7 @@ func (d *Deployer) StopAll(ctx context.Context) map[string]error {
 	for id, h := range handles {
 		if err := h.Stop(ctx); err != nil {
 			errs[id] = err
+			continue
 		}
 		d.removeHandle(id)
 	}

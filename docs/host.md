@@ -80,8 +80,10 @@ one is always connected. systemd considers a connector started after its first
 edge connection, so `oakd` also polls its `ready_url` (cloudflared's `/ready`)
 until it reports all 4 connections (up to 30s) before touching the next one;
 an empty `ready_url` skips that wait. If a restart or the wait fails, `oakd`
-stops there, the remaining connectors keep the previous config, and the deploy
-fails with the old machines left running. `tunnel_connectors` defaults to a
+aborts the promotion and attempts to restore the previously approved routes.
+When a connector may still use a withdrawn route, Oak keeps that IP reserved
+until a successful reload. Check every connector if restoration fails.
+`tunnel_connectors` defaults to a
 single `cloudflared` unit (the service above), which keeps working but still
 blips on every deploy.
 
@@ -154,17 +156,88 @@ As with an app's custom `domains` entries in `oak.toml`, the operator still
 creates the DNS record for `hostname` pointing at the tunnel (same CNAME
 pattern as section 4), and TLS for it is the destination zone's own.
 
+## Panel access
+
+Deploy the daemon before the matching panel. The public CLI endpoint is
+the panel's HTTPS `/api` with a personal token. The Unix socket and the
+daemon's bearer token grant operator access. Restrict both to trusted
+processes. Never pass identity headers from public requests to this socket.
+
+The panel sets exactly one of `X-Oak-User` or `X-Oak-Admin` to the verified
+GitHub login. Without either header, the existing operator protocol applies.
+A user can list only their own apps, machines and metrics. The host gauges
+and changes to domains require administrator access. A user's deploy without
+a domains declaration keeps the administrator's existing domain list.
+
+`GET /apps/{name}/access` returns 204 for an existing app the caller can
+manage, 403 for a protected name and 200 with `{"exists":false}` for an
+available name. Pre-provisioned secrets or volumes reserve an otherwise
+unused name for operators. The result is advisory. The actual write checks
+ownership again, under the per-app lock.
+
+## Deployment integrity and recovery
+
+The first deployment reserves the app name and owner. An administrator
+redeploying a legacy app preserves its empty owner and subnet zero. Migrate
+ownership separately with all dependent services.
+
+Oak records a candidate in the release history. It publishes the release,
+configuration and VM together after the release command, any configured
+service check and the tunnel reload succeed. Connector readiness does not
+verify an external HTTP request. Restart and scale use the approved
+release even when a later attempt failed. A failed first deploy requires a
+new deploy with the manifest.
+
+A deploy with independent disks can overlap the previous VM. Restart and
+scale reuse the writable root filesystem. A deploy that reuses a volume
+also needs exclusive access. These operations stop the original VM first
+and can interrupt the app. If the replacement fails, Oak attempts to boot
+the previous VM with its original IP after confirming the replacement has
+stopped. A failed stop requires operator attention. VM recovery cannot
+undo writes or migrations. Verify backups and compatibility before rollout.
+
+A tunnel reload can interrupt a remote request after `pending <id>`. The
+CLI checks the same machine through the authenticated status endpoint for
+up to 90 seconds. If the outcome is uncertain, check `oak status <app>`
+and the logs before retrying. Repeating a deploy can repeat its migrations.
+
+### First upgrade from a database without active releases
+
+Before upgrading, preserve a consistent SQLite backup and check stored
+manifests against the versions serving traffic, especially after failed
+deploys. Older versions could overwrite the configuration before health
+checks passed. The upgrade cannot reconstruct a lost configuration.
+
+Run the [read-only preflight](../scripts/check-active-releases.sql)
+on a consistent snapshot with SQLite JSON support. It lists the release
+that would be selected for each app without printing configuration values.
+
+```sh
+sqlite3 -readonly -header -column /path/to/backup/oak.db < scripts/check-active-releases.sql
+```
+
+Investigate multiple running VMs, incomplete starts and newer attempts.
+Compare the actual ports and mounts with the last known good manifest
+even when the release IDs match. An unsuccessful build or resize could
+change the stored manifest without inserting another release.
+
+The one-time migration associates each app with the release of its newest
+recorded running VM, matching previous route selection. It skips releases
+of other apps and leaves the active release unset if no such VM exists.
+In that case deploy explicitly with a verified manifest. Keep a copy of
+the original database for rollback. An older daemon does not maintain
+the new active release reference.
+
 ## Deploying updates to the box
 
 `make install BOX=oak@<host>` builds the Linux binaries, copies them over, and
 installs `oakd`/`oak-init`/`oak` plus the systemd units, then restarts `oakd`.
-Two things to know:
+Plan the rollout around these effects.
 
 - **Restarting `oakd` reboots every running microVM.** An `oakd` restart kills
-  the Firecracker children, so on start it reconciles and boots a fresh VM for
-  each `running` machine (with the current `/24` subnet + bridge). Expect a
-  brief blip on every app during the deploy; the tunnel connectors are restarted too when the
-  ingress is re-applied.
+  the Firecracker children. Startup recovers one running VM per active
+  release and refreshes the tunnel connectors. Expect a brief interruption
+  for every app on this host.
 - **The nftables ruleset is not touched by `make install`.** The `oak*`
   per-tenant rules live in `/etc/nftables.d/oak.nft`, written by
   `scripts/host-setup.sh`. Re-run that (or re-apply the file with `nft -f`) when

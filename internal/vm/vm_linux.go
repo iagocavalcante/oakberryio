@@ -137,6 +137,16 @@ func startMachine(ctx context.Context, spec Spec, meta mmds.Guest, tap netlink.L
 	fcMachine.Handlers.FcInit = fcMachine.Handlers.FcInit.Append(firecracker.NewSetMetadataHandler(meta))
 
 	if err := fcMachine.Start(ctx); err != nil {
+		// Start can fail after the VMM has opened the drives (for example
+		// while sending MMDS). The SDK owns cmd.Wait. Wait on the SDK's
+		// exit channel before the deployer can reuse those drives. If no
+		// child was spawned, the channel may never be closed.
+		if cmd.Process != nil {
+			if killErr := cmd.Process.Kill(); killErr != nil && !errors.Is(killErr, os.ErrProcessDone) {
+				err = errors.Join(err, fmt.Errorf("stop partial boot: %w", killErr))
+			}
+			_ = fcMachine.Wait(context.WithoutCancel(ctx))
+		}
 		logFile.Close()
 		return nil, fmt.Errorf("start machine: %w", err)
 	}

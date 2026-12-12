@@ -1,12 +1,7 @@
 package main
 
 import (
-	"archive/tar"
 	"flag"
-	"fmt"
-	"net/http"
-	"net/http/httptest"
-	"os"
 	"reflect"
 	"testing"
 )
@@ -47,43 +42,5 @@ func TestParseFlagsAnywhere(t *testing.T) {
 				t.Errorf("-s = %q, want %q", *s, tc.wantStr)
 			}
 		})
-	}
-}
-
-func TestPanelDeployBuildsRemotelyByDefault(t *testing.T) {
-	t.Chdir(t.TempDir())
-	if err := os.WriteFile("oak.toml", []byte("app='hello'"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile("Dockerfile", []byte("FROM scratch"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	calls := make(chan string, 2)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer personal" || r.Method != "POST" {
-			t.Error("missing authenticated POST")
-		}
-		calls <- r.URL.Path
-		switch r.URL.Path {
-		case "/api/apps/hello/build":
-			if _, err := tar.NewReader(r.Body).Next(); err != nil {
-				t.Error(err)
-			}
-			fmt.Fprintln(w, "image localhost:5000/hello:42")
-		case "/api/apps/hello/deploy":
-			fmt.Fprintln(w, "ok m1")
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer srv.Close()
-	t.Setenv("OAK_API", srv.URL+"/api/")
-	t.Setenv("OAK_TOKEN", "personal")
-	t.Setenv("PATH", "")
-	if err := runDeploy(nil); err != nil {
-		t.Fatal(err)
-	}
-	if len(calls) != 2 || <-calls != "/api/apps/hello/build" || <-calls != "/api/apps/hello/deploy" {
-		t.Fatal("expected build then deploy")
 	}
 }

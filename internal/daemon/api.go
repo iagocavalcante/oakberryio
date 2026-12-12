@@ -7,12 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -53,24 +51,25 @@ type API struct {
 // Mux builds the http.ServeMux shared by both listeners.
 func (a *API) Mux() *http.ServeMux {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /apps/{name}/deploy", a.appHandler(a.handleDeploy))
-	mux.HandleFunc("POST /apps/{name}/build", a.appHandler(a.handleBuild))
-	mux.HandleFunc("POST /apps/{name}/restart", a.appHandler(a.handleRestart))
-	mux.HandleFunc("POST /apps/{name}/scale", a.appHandler(a.handleScale))
-	mux.HandleFunc("DELETE /apps/{name}", a.appHandler(a.handleDestroy))
-	mux.HandleFunc("GET /apps/{name}/machines", a.appHandler(a.handleMachines))
-	mux.HandleFunc("GET /apps/{name}/logs", a.appHandler(a.handleLogs))
-	mux.HandleFunc("PUT /apps/{name}/secrets", a.appHandler(a.handleSecrets))
-	mux.HandleFunc("GET /apps/{name}/secrets", a.appHandler(a.handleListSecrets))
-	mux.HandleFunc("DELETE /apps/{name}/secrets", a.appHandler(a.handleUnsetSecrets))
-	mux.HandleFunc("POST /apps/{name}/volumes", a.appHandler(a.handleCreateVolume))
-	mux.HandleFunc("POST /apps/{name}/ssh", a.appHandler(a.handleSSH))
-	mux.HandleFunc("GET /apps/{name}/domains", a.appHandler(a.handleListDomains))
-	mux.HandleFunc("POST /apps/{name}/domains", a.appHandler(a.handleAddDomain))
-	mux.HandleFunc("DELETE /apps/{name}/domains/{hostname}", a.appHandler(a.handleRemoveDomain))
-	mux.HandleFunc("POST /apps/{name}/domains/{hostname}/dns", a.appHandler(a.handlePointDNS))
-	mux.HandleFunc("GET /apps", a.handleApps)
-	mux.HandleFunc("GET /metrics", a.handleMetrics)
+	mux.HandleFunc("GET /apps/{name}/access", scoped(a.handleAccess))
+	mux.HandleFunc("POST /apps/{name}/deploy", a.appHandler(deployApp, a.handleDeploy))
+	mux.HandleFunc("POST /apps/{name}/build", a.appHandler(buildImage, a.handleBuild))
+	mux.HandleFunc("POST /apps/{name}/restart", a.appHandler(writeApp, a.handleRestart))
+	mux.HandleFunc("POST /apps/{name}/scale", a.appHandler(writeApp, a.handleScale))
+	mux.HandleFunc("DELETE /apps/{name}", a.appHandler(writeApp, a.handleDestroy))
+	mux.HandleFunc("GET /apps/{name}/machines", a.appHandler(readApp, a.handleMachines))
+	mux.HandleFunc("GET /apps/{name}/logs", a.appHandler(readApp, a.handleLogs))
+	mux.HandleFunc("PUT /apps/{name}/secrets", a.appHandler(writeApp, a.handleSecrets))
+	mux.HandleFunc("GET /apps/{name}/secrets", a.appHandler(readApp, a.handleListSecrets))
+	mux.HandleFunc("DELETE /apps/{name}/secrets", a.appHandler(writeApp, a.handleUnsetSecrets))
+	mux.HandleFunc("POST /apps/{name}/volumes", a.appHandler(writeApp, a.handleCreateVolume))
+	mux.HandleFunc("POST /apps/{name}/ssh", a.appHandler(writeApp, a.handleSSH))
+	mux.HandleFunc("GET /apps/{name}/domains", a.appHandler(readApp, a.handleListDomains))
+	mux.HandleFunc("POST /apps/{name}/domains", a.appHandler(manageDomains, a.handleAddDomain))
+	mux.HandleFunc("DELETE /apps/{name}/domains/{hostname}", a.appHandler(manageDomains, a.handleRemoveDomain))
+	mux.HandleFunc("POST /apps/{name}/domains/{hostname}/dns", a.appHandler(manageDomains, a.handlePointDNS))
+	mux.HandleFunc("GET /apps", scoped(a.handleApps))
+	mux.HandleFunc("GET /metrics", scoped(a.handleMetrics))
 	mux.HandleFunc("GET /dashboard", a.handleDashboard)
 	mux.HandleFunc("GET /{$}", a.handleLanding)
 	mux.HandleFunc("GET /install.sh", a.handleInstallScript)
@@ -131,10 +130,7 @@ func (a *API) AuthMiddleware(next http.Handler) http.Handler {
 // handleDeploy runs a deploy and streams progress lines to the client.
 // Headers can't change once streaming starts, so the response is always
 // 200 OK; the caller must parse the stream for the outcome line ("ok
-// <machine-id>", or "error: <message>" as the last line). "ok" is emitted
-// as soon as the new machine is healthy and cut over, before the tunnel
-// restart that follows, so it is not necessarily the last line and the
-// stream may even be reset right after it.
+// <machine-id>" after promotion, or "error: <message>" as the last line).
 //
 // The plan's documented body is {"image": "..."}; that alone can't
 // bootstrap a brand new app's first deploy (there's no oak.toml on file
@@ -142,17 +138,11 @@ func (a *API) AuthMiddleware(next http.Handler) http.Handler {
 // oak.toml text. A redeploy of an already-known app can omit it and reuse
 // the last stored config -- see resolveConfig.
 //
-// An optional "owner" field records who created the app (e.g. a GitHub
-// login, set by the frontend panel; the CLI leaves it empty). It's
-// create-time only -- see Store.UpsertAppWithOwner -- so a redeploy can pass a
-// different (or no) owner without changing what was recorded on first
-// deploy.
-func (a *API) handleDeploy(w http.ResponseWriter, r *http.Request) {
+// The optional "owner" field records the creator's login for a new app.
+// Redeploys preserve the stored owner, including the empty owner that
+// keeps legacy apps on subnet zero.
+func (a *API) handleDeploy(w http.ResponseWriter, r *http.Request, scope store.Scope) {
 	name := r.PathValue("name")
-	if !appconfig.ValidName(name) {
-		http.Error(w, fmt.Sprintf("invalid app name %q", name), http.StatusBadRequest)
-		return
-	}
 	var body struct {
 		Image  string `json:"image"`
 		Config string `json:"config"`
@@ -173,11 +163,25 @@ func (a *API) handleDeploy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if user := r.Header.Get("X-Oak-User"); user != "" {
-		body.Owner = user
-		if len(cfg.Domains) > 0 || !a.Deployer.allowedImage(name, user, body.Image) {
+	if scope.Login != "" {
+		body.Owner = scope.Login
+	}
+	if !scope.Admin {
+		if (body.Config != "" && cfg.Domains != nil) || !a.Deployer.allowedImage(name, scope.Login, body.Image) {
 			http.Error(w, "forbidden domain or image", http.StatusForbidden)
 			return
+		}
+		// An owner's new config must not remove domains previously assigned
+		// by an administrator. Without a config we reuse the active one.
+		if body.Config != "" {
+			current, err := a.Deployer.appConfig(name)
+			if err != nil && !errors.Is(err, store.ErrAppNotFound) {
+				http.Error(w, "cannot verify domains", http.StatusInternalServerError)
+				return
+			}
+			if current != nil {
+				cfg.Domains = current.Domains
+			}
 		}
 		// Use the same collision checks as panel-managed custom domains.
 		err := a.Deployer.checkHostnameFree(name, a.Deployer.defaultHostname(name), nil)
@@ -200,12 +204,9 @@ func (a *API) handleDeploy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Success is signalled by bootFromRelease itself ("ok <machine-id>",
-	// emitted before the tunnel restart that may sever this stream), so the
-	// handlers below only ever add an error or a warning after it.
 	_, err = a.Deployer.deploy(r.Context(), cfg, body.Image, body.Owner, progress)
 	if err != nil {
-		progress(fmt.Sprintf("error: %v\n", err))
+		progress(streamFailure(err))
 		return
 	}
 }
@@ -224,15 +225,21 @@ func (a *API) resolveConfig(name, tomlText string) (*appconfig.Config, error) {
 		return cfg, nil
 	}
 
-	raw, err := a.Store.AppConfig(name)
+	_, cfg, err := a.Deployer.activeDeployment(name)
 	if err != nil {
-		return nil, fmt.Errorf("app %q has no stored config; first deploy must include \"config\": %w", name, err)
+		return nil, fmt.Errorf("app %q requires an explicit config: %w", name, err)
 	}
-	var cfg appconfig.Config
-	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
-		return nil, fmt.Errorf("decode stored config for %q: %w", name, err)
+	return cfg, nil
+}
+
+// Log tails may contain arbitrary guest output, including lines that look
+// like success. Keep the final outcome on a line controlled by oakd.
+func streamFailure(err error) string {
+	summary, details, multiline := strings.Cut(err.Error(), "\n")
+	if multiline {
+		return "detail: " + strings.ReplaceAll(details, "\n", "\ndetail: ") + "\nerror: " + summary + "\n"
 	}
-	return &cfg, nil
+	return "error: " + summary + "\n"
 }
 
 // handleBuild builds and pushes app's image on the box -- the `oak deploy
@@ -247,12 +254,8 @@ func (a *API) resolveConfig(name, tomlText string) (*appconfig.Config, error) {
 // handleDeploy: the response is always 200 OK and the real outcome is the
 // final streamed line, "image <ref>" on success or "error: <message>" on
 // failure.
-func (a *API) handleBuild(w http.ResponseWriter, r *http.Request) {
+func (a *API) handleBuild(w http.ResponseWriter, r *http.Request, scope store.Scope) {
 	name := r.PathValue("name")
-	if !appconfig.ValidName(name) {
-		http.Error(w, fmt.Sprintf("invalid app name %q", name), http.StatusBadRequest)
-		return
-	}
 
 	dockerfile := r.Header.Get("X-Oak-Dockerfile")
 	if dockerfile == "" {
@@ -302,7 +305,11 @@ func (a *API) handleBuild(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	image := fmt.Sprintf("%s%d", a.Deployer.imagePrefix(name, r.Header.Get("X-Oak-User")), time.Now().UnixNano())
+	var tenant string
+	if !scope.Admin {
+		tenant = scope.Login
+	}
+	image := fmt.Sprintf("%s%d", a.Deployer.imagePrefix(name, tenant), time.Now().UnixNano())
 	dockerArgs := buildDockerBuildArgs(image, dockerfilePath, ctxDir, buildArgs)
 
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -329,16 +336,12 @@ func (a *API) handleBuild(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(fw, "image %s\n", image)
 }
 
-// handleRestart reboots app from its latest stored release, with no
+// handleRestart reboots app from its active release, with no
 // rebuild. Streams progress exactly like handleDeploy; see that handler's
 // doc comment for the wire contract (always 200, final line is "ok
 // <machine-id>" or "error: <message>").
-func (a *API) handleRestart(w http.ResponseWriter, r *http.Request) {
+func (a *API) handleRestart(w http.ResponseWriter, r *http.Request, _ store.Scope) {
 	name := r.PathValue("name")
-	if !appconfig.ValidName(name) {
-		http.Error(w, fmt.Sprintf("invalid app name %q", name), http.StatusBadRequest)
-		return
-	}
 
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
@@ -352,21 +355,17 @@ func (a *API) handleRestart(w http.ResponseWriter, r *http.Request) {
 
 	_, err := a.Deployer.Restart(r.Context(), name, progress)
 	if err != nil {
-		progress(fmt.Sprintf("error: %v\n", err))
+		progress(streamFailure(err))
 		return
 	}
 }
 
 // handleScale resizes app's VM (memory and/or CPU count) and reboots it
-// from its latest release, streaming progress the same way handleDeploy and
+// from its active release, streaming progress the same way handleDeploy and
 // handleRestart do. Rejects a request that leaves both fields zero -- that
 // would be a no-op resize that still reboots the app for nothing.
-func (a *API) handleScale(w http.ResponseWriter, r *http.Request) {
+func (a *API) handleScale(w http.ResponseWriter, r *http.Request, _ store.Scope) {
 	name := r.PathValue("name")
-	if !appconfig.ValidName(name) {
-		http.Error(w, fmt.Sprintf("invalid app name %q", name), http.StatusBadRequest)
-		return
-	}
 	var body struct {
 		MemoryMB int `json:"memory_mb"`
 		CPUs     int `json:"cpus"`
@@ -392,19 +391,15 @@ func (a *API) handleScale(w http.ResponseWriter, r *http.Request) {
 
 	_, err := a.Deployer.Scale(r.Context(), name, body.MemoryMB, body.CPUs, progress)
 	if err != nil {
-		progress(fmt.Sprintf("error: %v\n", err))
+		progress(streamFailure(err))
 		return
 	}
 }
 
 // handleDestroy tears down app entirely: every machine, all its rows, its
 // on-disk artifacts, and its tunnel route.
-func (a *API) handleDestroy(w http.ResponseWriter, r *http.Request) {
+func (a *API) handleDestroy(w http.ResponseWriter, r *http.Request, _ store.Scope) {
 	name := r.PathValue("name")
-	if !appconfig.ValidName(name) {
-		http.Error(w, fmt.Sprintf("invalid app name %q", name), http.StatusBadRequest)
-		return
-	}
 	if err := a.Deployer.Destroy(r.Context(), name); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -412,30 +407,25 @@ func (a *API) handleDestroy(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (a *API) handleMachines(w http.ResponseWriter, r *http.Request) {
+func (a *API) handleMachines(w http.ResponseWriter, r *http.Request, scope store.Scope) {
 	name := r.PathValue("name")
-	if !appconfig.ValidName(name) {
-		http.Error(w, fmt.Sprintf("invalid app name %q", name), http.StatusBadRequest)
-		return
-	}
-	machines, err := a.Store.MachinesForApp(name)
+	machines, err := a.Store.VisibleMachines(scope, name)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
+	if machines == nil {
+		machines = []store.Machine{}
+	}
 	_ = json.NewEncoder(w).Encode(machines)
 }
 
 // handleLogs dumps the most recently created machine's log file. With
 // ?follow=1 it tails the file until the client disconnects.
-func (a *API) handleLogs(w http.ResponseWriter, r *http.Request) {
+func (a *API) handleLogs(w http.ResponseWriter, r *http.Request, scope store.Scope) {
 	name := r.PathValue("name")
-	if !appconfig.ValidName(name) {
-		http.Error(w, fmt.Sprintf("invalid app name %q", name), http.StatusBadRequest)
-		return
-	}
-	machines, err := a.Store.MachinesForApp(name)
+	machines, err := a.Store.VisibleMachines(scope, name)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -444,7 +434,7 @@ func (a *API) handleLogs(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no machines for app "+name, http.StatusNotFound)
 		return
 	}
-	// MachinesForApp orders by created_at descending; the most recent is first.
+	// VisibleMachines returns the newest machine first.
 	m := machines[0]
 	logPath := filepath.Join(a.Deployer.LogDir, name, m.ID+".log")
 
@@ -486,12 +476,8 @@ func (a *API) handleLogs(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (a *API) handleSecrets(w http.ResponseWriter, r *http.Request) {
+func (a *API) handleSecrets(w http.ResponseWriter, r *http.Request, _ store.Scope) {
 	name := r.PathValue("name")
-	if !appconfig.ValidName(name) {
-		http.Error(w, fmt.Sprintf("invalid app name %q", name), http.StatusBadRequest)
-		return
-	}
 	var body map[string]string
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -519,34 +505,21 @@ func (a *API) handleSecrets(w http.ResponseWriter, r *http.Request) {
 
 // handleListSecrets returns the sorted key names of app's secrets, never
 // their ciphertext or plaintext values.
-func (a *API) handleListSecrets(w http.ResponseWriter, r *http.Request) {
+func (a *API) handleListSecrets(w http.ResponseWriter, r *http.Request, scope store.Scope) {
 	name := r.PathValue("name")
-	if !appconfig.ValidName(name) {
-		http.Error(w, fmt.Sprintf("invalid app name %q", name), http.StatusBadRequest)
-		return
-	}
-	encrypted, err := a.Store.Secrets(name)
+	keys, err := a.Store.VisibleSecretKeys(scope, name)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	keys := make([]string, 0, len(encrypted))
-	for k := range encrypted {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(keys)
 }
 
 // handleUnsetSecrets deletes the named secret keys for app. Missing keys are
 // silently ignored, matching DeleteSecret's own semantics.
-func (a *API) handleUnsetSecrets(w http.ResponseWriter, r *http.Request) {
+func (a *API) handleUnsetSecrets(w http.ResponseWriter, r *http.Request, _ store.Scope) {
 	name := r.PathValue("name")
-	if !appconfig.ValidName(name) {
-		http.Error(w, fmt.Sprintf("invalid app name %q", name), http.StatusBadRequest)
-		return
-	}
 	var body struct {
 		Keys []string `json:"keys"`
 	}
@@ -563,12 +536,8 @@ func (a *API) handleUnsetSecrets(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (a *API) handleCreateVolume(w http.ResponseWriter, r *http.Request) {
+func (a *API) handleCreateVolume(w http.ResponseWriter, r *http.Request, _ store.Scope) {
 	app := r.PathValue("name")
-	if !appconfig.ValidName(app) {
-		http.Error(w, fmt.Sprintf("invalid app name %q", app), http.StatusBadRequest)
-		return
-	}
 	var body struct {
 		Name   string `json:"name"`
 		SizeGB int    `json:"size_gb"`
@@ -638,12 +607,8 @@ func (a *API) handleCreateVolume(w http.ResponseWriter, r *http.Request) {
 // failure up to that point can still be reported as a normal HTTP error;
 // once hijacked and the "200 OK" status line is on the wire, any further
 // failure can only be reported as a line of text on the stream itself.
-func (a *API) handleSSH(w http.ResponseWriter, r *http.Request) {
+func (a *API) handleSSH(w http.ResponseWriter, r *http.Request, _ store.Scope) {
 	name := r.PathValue("name")
-	if !appconfig.ValidName(name) {
-		http.Error(w, fmt.Sprintf("invalid app name %q", name), http.StatusBadRequest)
-		return
-	}
 
 	machines, err := a.Store.MachinesForApp(name)
 	if err != nil {
@@ -690,44 +655,33 @@ func (a *API) handleSSH(w http.ResponseWriter, r *http.Request) {
 	bridge(clientConn, vsockConn)
 }
 
-// handleApps lists registered apps. Plain GET /apps returns the []string
-// the CLI has always expected; GET /apps?detail=1 additionally includes
-// each app's owner (see Store.AppsDetailed), for the frontend panel to
-// filter/enforce by.
-func (a *API) handleApps(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Query().Get("detail") == "1" {
-		apps, err := a.Store.AppsDetailed()
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		out := make([]appDetail, 0, len(apps))
-		for _, app := range apps {
-			detail := appDetail{AppInfo: app}
-			if a.Deployer.Domain != "" {
-				detail.URL = "https://" + a.Deployer.defaultHostname(app.Name)
-			}
-			// One app's unreadable config must not break the whole list (it
-			// never could before domain_count existed): report 0 and log it.
-			if detail.DomainCount, err = a.Deployer.customDomainCount(app.Name); err != nil {
-				log.Printf("oakd: domain count for %s: %v", app.Name, err)
-				detail.DomainCount = 0
-			}
-			out = append(out, detail)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(out)
-		return
-	}
-
-	apps, err := a.Store.Apps()
+// handleApps preserves the CLI's plain array of names and the panel's
+// detailed listing, both limited to the same set of visible applications.
+func (a *API) handleApps(w http.ResponseWriter, r *http.Request, scope store.Scope) {
+	detail := r.URL.Query().Get("detail") == "1"
+	apps, err := a.Store.VisibleApps(scope, detail)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, "cannot list apps", http.StatusInternalServerError)
 		return
 	}
-	sort.Strings(apps)
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(apps)
+	if !detail {
+		names := make([]string, 0, len(apps))
+		for _, app := range apps {
+			names = append(names, app.Name)
+		}
+		_ = json.NewEncoder(w).Encode(names)
+		return
+	}
+	out := make([]appDetail, 0, len(apps))
+	for _, app := range apps {
+		entry := appDetail{AppInfo: app.AppInfo, DomainCount: app.DomainCount}
+		if a.Deployer.Domain != "" {
+			entry.URL = "https://" + a.Deployer.defaultHostname(app.Name)
+		}
+		out = append(out, entry)
+	}
+	_ = json.NewEncoder(w).Encode(out)
 }
 
 // metricsMachine is one running microVM's identity (from the store) joined
@@ -747,20 +701,25 @@ type metricsMachine struct {
 // current running machines with the daemon's background sampler output.
 // A machine the sampler hasn't published metrics for yet (e.g. it started
 // after the last sample tick) simply reports zero.
-func (a *API) handleMetrics(w http.ResponseWriter, r *http.Request) {
-	machines, err := a.Store.RunningMachines()
+func (a *API) handleMetrics(w http.ResponseWriter, r *http.Request, scope store.Scope) {
+	machines, err := a.Store.VisibleMachines(scope, "")
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	snap := a.Metrics.get()
+	var snap metrics.Snapshot
+	if a.Metrics != nil {
+		snap = a.Metrics.get()
+	}
 
 	out := struct {
-		Host     metrics.HostMetrics `json:"host"`
-		Machines []metricsMachine    `json:"machines"`
+		Host     *metrics.HostMetrics `json:"host,omitempty"`
+		Machines []metricsMachine     `json:"machines"`
 	}{
-		Host:     snap.Host,
 		Machines: make([]metricsMachine, 0, len(machines)),
+	}
+	if scope.Admin {
+		out.Host = &snap.Host
 	}
 	for _, m := range machines {
 		mm := snap.Machines[m.ID]
@@ -838,12 +797,9 @@ func writeDomain(w http.ResponseWriter, status int, info DomainInfo, err error) 
 	_ = json.NewEncoder(w).Encode(info)
 }
 
-func (a *API) handleListDomains(w http.ResponseWriter, r *http.Request) {
-	name, ok := validAppName(w, r)
-	if !ok {
-		return
-	}
-	domains, err := a.Deployer.ListDomains(r.Context(), name)
+func (a *API) handleListDomains(w http.ResponseWriter, r *http.Request, scope store.Scope) {
+	name := r.PathValue("name")
+	domains, err := a.Deployer.listDomains(r.Context(), name, scope)
 	if err != nil {
 		http.Error(w, err.Error(), domainErrorStatus(err))
 		return
@@ -852,11 +808,8 @@ func (a *API) handleListDomains(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(domains)
 }
 
-func (a *API) handleAddDomain(w http.ResponseWriter, r *http.Request) {
-	name, ok := validAppName(w, r)
-	if !ok {
-		return
-	}
+func (a *API) handleAddDomain(w http.ResponseWriter, r *http.Request, _ store.Scope) {
+	name := r.PathValue("name")
 	var body struct {
 		Hostname string `json:"hostname"`
 	}
@@ -868,20 +821,14 @@ func (a *API) handleAddDomain(w http.ResponseWriter, r *http.Request) {
 	writeDomain(w, http.StatusCreated, info, err)
 }
 
-func (a *API) handleRemoveDomain(w http.ResponseWriter, r *http.Request) {
-	name, ok := validAppName(w, r)
-	if !ok {
-		return
-	}
+func (a *API) handleRemoveDomain(w http.ResponseWriter, r *http.Request, _ store.Scope) {
+	name := r.PathValue("name")
 	info, err := a.Deployer.RemoveDomain(r.Context(), name, r.PathValue("hostname"))
 	writeDomain(w, http.StatusOK, info, err)
 }
 
-func (a *API) handlePointDNS(w http.ResponseWriter, r *http.Request) {
-	name, ok := validAppName(w, r)
-	if !ok {
-		return
-	}
+func (a *API) handlePointDNS(w http.ResponseWriter, r *http.Request, _ store.Scope) {
+	name := r.PathValue("name")
 	var body struct {
 		Replace bool `json:"replace"`
 	}

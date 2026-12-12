@@ -55,6 +55,10 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	if err := migrateActiveRelease(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate active releases: %w", err)
+	}
 	return &Store{db: db}, nil
 }
 
@@ -97,18 +101,17 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
-// UpsertApp creates the app or replaces its stored config if it already
-// exists.
+// UpsertApp creates an ownerless app or replaces only an existing app's config.
 func (s *Store) UpsertApp(name, configJSON string) error {
 	return s.UpsertAppWithOwner(name, configJSON, "")
 }
 
-// UpsertAppWithOwner records ownership before the first machine starts,
-// including when a failed build leaves an app row behind.
+// UpsertAppWithOwner records the owner only on creation. An empty owner
+// keeps legacy apps on subnet zero, even when an admin updates the config.
 func (s *Store) UpsertAppWithOwner(name, configJSON, owner string) error {
 	_, err := s.db.Exec(
 		`INSERT INTO apps(name, config, owner) VALUES (?, ?, ?)
-		 ON CONFLICT(name) DO UPDATE SET config = excluded.config, owner = CASE WHEN apps.owner = '' THEN excluded.owner ELSE apps.owner END`,
+		 ON CONFLICT(name) DO UPDATE SET config = excluded.config`,
 		name, configJSON, owner,
 	)
 	if err != nil {
@@ -139,7 +142,7 @@ func (s *Store) Apps() ([]string, error) {
 	return apps, nil
 }
 
-// AppConfig returns the config most recently stored for app by UpsertApp.
+// AppConfig returns the committed configuration, or {} for a reservation.
 func (s *Store) AppConfig(name string) (string, error) {
 	var config string
 	err := s.db.QueryRow(`SELECT config FROM apps WHERE name = ?`, name).Scan(&config)
@@ -152,10 +155,9 @@ func (s *Store) AppConfig(name string) (string, error) {
 	return config, nil
 }
 
-// SetAppOwner records app's owner, but only if it doesn't have one yet.
-// Ownership is create-time only: once set, a later call (e.g. a redeploy
-// with a different owner) is a silent no-op, so an app's owner never
-// changes after its first deploy.
+// SetAppOwner explicitly assigns an owner to a previously ownerless app.
+// This changes the subnet used on future boots and requires a planned
+// migration. Deploys must preserve the existing owner, including "".
 func (s *Store) SetAppOwner(name, owner string) error {
 	if _, err := s.db.Exec(`UPDATE apps SET owner = ? WHERE name = ? AND owner = ''`, owner, name); err != nil {
 		return fmt.Errorf("set owner for app %s: %w", name, err)
@@ -505,8 +507,7 @@ func (s *Store) MachinesForApp(app string) ([]Machine, error) {
 }
 
 // RunningMachines lists every machine in the "running" state, across all
-// apps, most recently created first. Used by the daemon's startup reconcile
-// loop.
+// apps, most recently created first. For routing and recovery use ActiveMachines.
 func (s *Store) RunningMachines() ([]Machine, error) {
 	rows, err := s.db.Query(
 		`SELECT id, app, release_id, node_id, ip, tap, state, COALESCE(pid, 0), created_at
@@ -622,7 +623,7 @@ func (s *Store) ReleaseByID(id int64) (Release, error) {
 	return r, nil
 }
 
-// LatestRelease returns the most recently created release for app.
+// LatestRelease includes rejected attempts. Never use it to select a release to boot.
 func (s *Store) LatestRelease(app string) (Release, error) {
 	var r Release
 	err := s.db.QueryRow(
