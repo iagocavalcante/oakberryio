@@ -84,11 +84,17 @@ is in [`docs/host.md`](docs/host.md).
 
 ## Quickstart
 
-Once the box is up and `oakd` is running, from an app directory with an
-`oak.toml`:
+For panel access, generate a personal token at `/tokens`, store it in
+`~/.oak/token` (mode 600) or set `OAK_TOKEN` through a secret manager.
+Set `OAK_API=https://your-panel.example.com/api`. With this endpoint,
+`oak deploy` uploads the context and builds on the server without local
+Docker or registry access. Exclude credentials using `.dockerignore`.
+Use an updated daemon and panel together for owner checks.
+
+From the app directory with an `oak.toml`:
 
 ```sh
-oak deploy            # build locally + push to the box's registry, then deploy
+oak deploy            # remote on panel /api, local on the Unix socket
 oak deploy --remote   # or build on the box (no local Docker needed)
 oak apps              # list apps
 oak status myapp      # machines, IPs, health

@@ -76,6 +76,11 @@ func buildDockerBuildArgs(image, dockerfilePath, contextDir string, buildArgs ma
 // root, so a malformed or malicious tar must not be able to write outside
 // dir.
 func extractBuildContext(r io.Reader, dir string) error {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
 	tr := tar.NewReader(r)
 	for {
 		hdr, err := tr.Next()
@@ -86,21 +91,21 @@ func extractBuildContext(r io.Reader, dir string) error {
 			return fmt.Errorf("read tar header: %w", err)
 		}
 
-		target, err := safeExtractPath(dir, hdr.Name)
+		target, err := safeExtractPath(".", hdr.Name)
 		if err != nil {
 			return err
 		}
 
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(target, 0755); err != nil {
+			if err := root.MkdirAll(target, 0755); err != nil {
 				return fmt.Errorf("mkdir %s: %w", target, err)
 			}
 		case tar.TypeReg:
-			if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+			if err := root.MkdirAll(filepath.Dir(target), 0755); err != nil {
 				return fmt.Errorf("mkdir %s: %w", filepath.Dir(target), err)
 			}
-			f, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.FileMode(hdr.Mode)&0777)
+			f, err := root.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.FileMode(hdr.Mode)&0777)
 			if err != nil {
 				return fmt.Errorf("create %s: %w", target, err)
 			}
@@ -112,21 +117,15 @@ func extractBuildContext(r io.Reader, dir string) error {
 				return fmt.Errorf("close %s: %w", target, err)
 			}
 		case tar.TypeSymlink:
-			// hdr.Linkname is the symlink's target, not a path within the
-			// tar -- it isn't run through safeExtractPath and can point
-			// anywhere, including outside dir. That matches what `tar`
-			// (and docker build's own context handling) does with any
-			// symlink: the link is recorded as-is, and only matters if
-			// something later resolves it. Rejecting or rewriting targets
-			// here would make a build behave differently against oakd than
-			// the same Dockerfile does with a local `docker build`.
-			if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+			// Preserve links in the context. Subsequent writes through them
+			// are confined to the extraction root by os.Root.
+			if err := root.MkdirAll(filepath.Dir(target), 0755); err != nil {
 				return fmt.Errorf("mkdir %s: %w", filepath.Dir(target), err)
 			}
-			if err := os.RemoveAll(target); err != nil {
+			if err := root.RemoveAll(target); err != nil {
 				return fmt.Errorf("remove existing %s: %w", target, err)
 			}
-			if err := os.Symlink(hdr.Linkname, target); err != nil {
+			if err := root.Symlink(hdr.Linkname, target); err != nil {
 				return fmt.Errorf("symlink %s: %w", target, err)
 			}
 		default:
@@ -140,8 +139,6 @@ func extractBuildContext(r io.Reader, dir string) error {
 // surviving a path.Clean. Tar entry names always use "/" as the separator
 // regardless of platform (the tar format's own spec), so this cleans with
 // package path, not filepath, before converting to the local OS form.
-// Mirrors internal/rootfs's safeJoin, the equivalent guard for the tar
-// streams `docker pull` produces when flattening an image's layers.
 //
 // Also used directly by handleBuild to resolve the X-Oak-Dockerfile header
 // against the extracted context dir, since that header is just as
@@ -157,7 +154,7 @@ func safeExtractPath(dir, name string) (string, error) {
 
 	cleanDir := filepath.Clean(dir)
 	target := filepath.Join(cleanDir, filepath.FromSlash(cleaned))
-	if target != cleanDir && !strings.HasPrefix(target, cleanDir+string(os.PathSeparator)) {
+	if cleanDir != "." && target != cleanDir && !strings.HasPrefix(target, cleanDir+string(os.PathSeparator)) {
 		return "", fmt.Errorf("tar entry %q: escapes build context", name)
 	}
 	return target, nil

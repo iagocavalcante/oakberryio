@@ -135,3 +135,13 @@ func TestParseBuildArgsHeaderInvalidJSON(t *testing.T) {
 		t.Fatal("parseBuildArgsHeader: want error for invalid JSON, got nil")
 	}
 }
+
+func TestBuildContextConfinesWrites(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Symlink(t.TempDir(), filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := extractBuildContext(bytes.NewReader(tarOf(t, "link/file", tar.TypeReg)), dir); err == nil {
+		t.Fatal("expected write outside context to be refused")
+	}
+}

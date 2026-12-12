@@ -34,11 +34,25 @@ type Transport struct {
 // NewTransport builds a Transport from the environment.
 func NewTransport() (*Transport, error) {
 	if api := os.Getenv("OAK_API"); api != "" {
+		u, err := url.Parse(api)
+		if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.ForceQuery {
+			return nil, fmt.Errorf("OAK_API must be a base URL without credentials, query or fragment")
+		}
+		ip := net.ParseIP(u.Hostname())
+		if u.Scheme != "https" && !(u.Scheme == "http" && (u.Hostname() == "localhost" || ip.IsLoopback())) {
+			return nil, fmt.Errorf("OAK_API requires HTTPS outside loopback")
+		}
 		token, err := apiToken()
 		if err != nil {
 			return nil, err
 		}
-		return &Transport{Client: http.DefaultClient, BaseURL: strings.TrimRight(api, "/"), Token: token}, nil
+		token = strings.TrimSpace(token)
+		if token == "" {
+			return nil, fmt.Errorf("empty Oak API token")
+		}
+		// Never replay a bearer token or build context to a redirect target.
+		client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		return &Transport{Client: client, BaseURL: strings.TrimRight(api, "/"), Token: token}, nil
 	}
 
 	socket := os.Getenv("OAK_SOCKET")

@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"sort"
 	"strconv"
+	"strings"
 	"text/tabwriter"
 	"time"
 
@@ -98,7 +99,7 @@ commands:
 func runDeploy(args []string) error {
 	fs := flag.NewFlagSet("deploy", flag.ExitOnError)
 	configPath := fs.String("c", "oak.toml", "path to oak.toml")
-	remote := fs.Bool("remote", false, "build the image on the box instead of locally (see docs/plans/2026-09-15-remote-build-design.md)")
+	remote := fs.Bool("remote", strings.HasSuffix(strings.TrimRight(os.Getenv("OAK_API"), "/"), "/api"), "build on the server (default for panel /api endpoints)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}

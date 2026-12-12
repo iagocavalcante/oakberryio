@@ -129,3 +129,13 @@ func TestNewTransportFallsBackToTokenFile(t *testing.T) {
 		t.Fatalf("Authorization = %q, want %q", gotAuth, "Bearer from-file")
 	}
 }
+
+func TestRefuseInsecureAPI(t *testing.T) {
+	t.Setenv("OAK_TOKEN", "personal")
+	for _, api := range []string{"http://panel.example/api", "https://user@panel.example/api", "https://panel.example/api?debug=1"} {
+		t.Setenv("OAK_API", api)
+		if _, err := NewTransport(); err == nil {
+			t.Errorf("accepted %s", api)
+		}
+	}
+}

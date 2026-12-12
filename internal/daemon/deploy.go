@@ -75,7 +75,7 @@ func vsockSocketPath(socketDir, id string) string {
 }
 
 // subnetForApp resolves app's tenant subnet index from its recorded owner
-// (apps.owner, set once at create time by SetAppOwner), allocating a new
+// (apps.owner, set at create time by UpsertAppWithOwner), allocating a new
 // subnet the first time that owner deploys anything. Every place that boots
 // a machine (bootFromRelease, runReleaseCommand, reconcileOne) calls this
 // so the same owner always lands on the same bridge.
@@ -203,6 +203,10 @@ type Deployer struct {
 // parameter rather than a Deployer field so that concurrent Deploy calls for
 // different apps never cross-write into each other's progress stream.
 func (d *Deployer) Deploy(ctx context.Context, cfg *appconfig.Config, image string, progress func(string)) (string, error) {
+	return d.deploy(ctx, cfg, image, "", progress)
+}
+
+func (d *Deployer) deploy(ctx context.Context, cfg *appconfig.Config, image, owner string, progress func(string)) (string, error) {
 	emit := func(msg string) {
 		if progress != nil {
 			progress(msg)
@@ -213,7 +217,7 @@ func (d *Deployer) Deploy(ctx context.Context, cfg *appconfig.Config, image stri
 	if err != nil {
 		return "", fmt.Errorf("marshal config for %s: %w", cfg.App, err)
 	}
-	if err := d.Store.UpsertApp(cfg.App, string(configJSON)); err != nil {
+	if err := d.Store.UpsertAppWithOwner(cfg.App, string(configJSON), owner); err != nil {
 		return "", fmt.Errorf("upsert app %s: %w", cfg.App, err)
 	}
 	d.cacheConfig(cfg.App, cfg)
@@ -711,6 +715,10 @@ func (d *Deployer) Destroy(ctx context.Context, app string) error {
 	if err := d.Store.DeleteSecretsForApp(app); err != nil {
 		return err
 	}
+	volumes, err := d.Store.Volumes(app)
+	if err != nil {
+		return err
+	}
 	if err := d.Store.DeleteVolumesForApp(app); err != nil {
 		return err
 	}
@@ -739,13 +747,10 @@ func (d *Deployer) Destroy(ctx context.Context, app string) error {
 	if err := os.RemoveAll(filepath.Join(d.LogDir, app)); err != nil {
 		return fmt.Errorf("remove logs for %s: %w", app, err)
 	}
-	volumeImgs, err := filepath.Glob(filepath.Join(d.DataDir, "volumes", app+"-*.img"))
-	if err != nil {
-		return fmt.Errorf("glob volumes for %s: %w", app, err)
-	}
-	for _, p := range volumeImgs {
-		if err := os.Remove(p); err != nil {
-			return fmt.Errorf("remove volume file %s: %w", p, err)
+	// Only remove recorded paths: legacy flat filenames can share prefixes.
+	for _, v := range volumes {
+		if err := os.Remove(v.Path); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove volume file %s: %w", v.Path, err)
 		}
 	}
 

@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/iagocavalcante/oakberryio/internal/appconfig"
@@ -38,6 +39,7 @@ var boxSH []byte
 // volumes and app listing. The same Mux is served on both the trusted unix
 // socket and the bearer-token-guarded TCP listener; see daemon.go.
 type API struct {
+	writes   sync.Map
 	Deployer *Deployer
 	Store    *store.Store
 	Token    string // bearer token required on the TCP listener; unix socket is trusted local access
@@ -51,22 +53,22 @@ type API struct {
 // Mux builds the http.ServeMux shared by both listeners.
 func (a *API) Mux() *http.ServeMux {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /apps/{name}/deploy", a.handleDeploy)
-	mux.HandleFunc("POST /apps/{name}/build", a.handleBuild)
-	mux.HandleFunc("POST /apps/{name}/restart", a.handleRestart)
-	mux.HandleFunc("POST /apps/{name}/scale", a.handleScale)
-	mux.HandleFunc("DELETE /apps/{name}", a.handleDestroy)
-	mux.HandleFunc("GET /apps/{name}/machines", a.handleMachines)
-	mux.HandleFunc("GET /apps/{name}/logs", a.handleLogs)
-	mux.HandleFunc("PUT /apps/{name}/secrets", a.handleSecrets)
-	mux.HandleFunc("GET /apps/{name}/secrets", a.handleListSecrets)
-	mux.HandleFunc("DELETE /apps/{name}/secrets", a.handleUnsetSecrets)
-	mux.HandleFunc("POST /apps/{name}/volumes", a.handleCreateVolume)
-	mux.HandleFunc("POST /apps/{name}/ssh", a.handleSSH)
-	mux.HandleFunc("GET /apps/{name}/domains", a.handleListDomains)
-	mux.HandleFunc("POST /apps/{name}/domains", a.handleAddDomain)
-	mux.HandleFunc("DELETE /apps/{name}/domains/{hostname}", a.handleRemoveDomain)
-	mux.HandleFunc("POST /apps/{name}/domains/{hostname}/dns", a.handlePointDNS)
+	mux.HandleFunc("POST /apps/{name}/deploy", a.appHandler(a.handleDeploy))
+	mux.HandleFunc("POST /apps/{name}/build", a.appHandler(a.handleBuild))
+	mux.HandleFunc("POST /apps/{name}/restart", a.appHandler(a.handleRestart))
+	mux.HandleFunc("POST /apps/{name}/scale", a.appHandler(a.handleScale))
+	mux.HandleFunc("DELETE /apps/{name}", a.appHandler(a.handleDestroy))
+	mux.HandleFunc("GET /apps/{name}/machines", a.appHandler(a.handleMachines))
+	mux.HandleFunc("GET /apps/{name}/logs", a.appHandler(a.handleLogs))
+	mux.HandleFunc("PUT /apps/{name}/secrets", a.appHandler(a.handleSecrets))
+	mux.HandleFunc("GET /apps/{name}/secrets", a.appHandler(a.handleListSecrets))
+	mux.HandleFunc("DELETE /apps/{name}/secrets", a.appHandler(a.handleUnsetSecrets))
+	mux.HandleFunc("POST /apps/{name}/volumes", a.appHandler(a.handleCreateVolume))
+	mux.HandleFunc("POST /apps/{name}/ssh", a.appHandler(a.handleSSH))
+	mux.HandleFunc("GET /apps/{name}/domains", a.appHandler(a.handleListDomains))
+	mux.HandleFunc("POST /apps/{name}/domains", a.appHandler(a.handleAddDomain))
+	mux.HandleFunc("DELETE /apps/{name}/domains/{hostname}", a.appHandler(a.handleRemoveDomain))
+	mux.HandleFunc("POST /apps/{name}/domains/{hostname}/dns", a.appHandler(a.handlePointDNS))
 	mux.HandleFunc("GET /apps", a.handleApps)
 	mux.HandleFunc("GET /metrics", a.handleMetrics)
 	mux.HandleFunc("GET /dashboard", a.handleDashboard)
@@ -142,7 +144,7 @@ func (a *API) AuthMiddleware(next http.Handler) http.Handler {
 //
 // An optional "owner" field records who created the app (e.g. a GitHub
 // login, set by the frontend panel; the CLI leaves it empty). It's
-// create-time only -- see Store.SetAppOwner -- so a redeploy can pass a
+// create-time only -- see Store.UpsertAppWithOwner -- so a redeploy can pass a
 // different (or no) owner without changing what was recorded on first
 // deploy.
 func (a *API) handleDeploy(w http.ResponseWriter, r *http.Request) {
@@ -171,6 +173,23 @@ func (a *API) handleDeploy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if user := r.Header.Get("X-Oak-User"); user != "" {
+		body.Owner = user
+		if len(cfg.Domains) > 0 || !a.Deployer.allowedImage(name, user, body.Image) {
+			http.Error(w, "forbidden domain or image", http.StatusForbidden)
+			return
+		}
+		// Use the same collision checks as panel-managed custom domains.
+		err := a.Deployer.checkHostnameFree(name, a.Deployer.defaultHostname(name), nil)
+		if errors.Is(err, ErrHostnameReserved) || errors.Is(err, ErrHostnameTaken) {
+			http.Error(w, "reserved hostname", http.StatusForbidden)
+			return
+		}
+		if err != nil {
+			http.Error(w, "cannot verify routes", http.StatusInternalServerError)
+			return
+		}
+	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	flusher, _ := w.(http.Flusher)
@@ -184,15 +203,10 @@ func (a *API) handleDeploy(w http.ResponseWriter, r *http.Request) {
 	// Success is signalled by bootFromRelease itself ("ok <machine-id>",
 	// emitted before the tunnel restart that may sever this stream), so the
 	// handlers below only ever add an error or a warning after it.
-	_, err = a.Deployer.Deploy(r.Context(), cfg, body.Image, progress)
+	_, err = a.Deployer.deploy(r.Context(), cfg, body.Image, body.Owner, progress)
 	if err != nil {
 		progress(fmt.Sprintf("error: %v\n", err))
 		return
-	}
-	// Deploy's UpsertApp has created the app row by now (on both a first
-	// deploy and a redeploy), so the row SetAppOwner needs always exists.
-	if err := a.Store.SetAppOwner(name, body.Owner); err != nil {
-		progress(fmt.Sprintf("warning: failed to record owner: %v\n", err))
 	}
 }
 
@@ -276,7 +290,19 @@ func (a *API) handleBuild(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	image := fmt.Sprintf("%s/%s:%d", a.Deployer.Registry, name, time.Now().UnixNano())
+	root, err := os.OpenRoot(ctxDir)
+	if err != nil {
+		http.Error(w, "cannot open build context", 500)
+		return
+	}
+	info, err := root.Stat(filepath.Clean(dockerfile))
+	root.Close()
+	if err != nil || !info.Mode().IsRegular() {
+		http.Error(w, "invalid Dockerfile in build context", 400)
+		return
+	}
+
+	image := fmt.Sprintf("%s%d", a.Deployer.imagePrefix(name, r.Header.Get("X-Oak-User")), time.Now().UnixNano())
 	dockerArgs := buildDockerBuildArgs(image, dockerfilePath, ctxDir, buildArgs)
 
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -555,25 +581,31 @@ func (a *API) handleCreateVolume(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "name and a positive size_gb are required", http.StatusBadRequest)
 		return
 	}
-	// body.Name becomes part of a filesystem path below (dir/<app>-<name>.img);
+	// body.Name becomes part of a filesystem path below (dir/<app>/<name>.img);
 	// reject anything that isn't a plain app-style name before it gets there.
 	if !appconfig.ValidName(body.Name) {
 		http.Error(w, fmt.Sprintf("invalid volume name %q", body.Name), http.StatusBadRequest)
 		return
 	}
 
-	dir := filepath.Join(a.Deployer.DataDir, "volumes")
+	dir := filepath.Join(a.Deployer.DataDir, "volumes", app)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	path := filepath.Join(dir, fmt.Sprintf("%s-%s.img", app, body.Name))
+	path := filepath.Join(dir, body.Name+".img")
 
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0644)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	saved := false
+	defer func() {
+		if !saved {
+			os.Remove(path)
+		}
+	}()
 	closeErr := f.Close()
 	if closeErr != nil {
 		http.Error(w, closeErr.Error(), http.StatusInternalServerError)
@@ -591,6 +623,7 @@ func (a *API) handleCreateVolume(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	saved = true
 	w.WriteHeader(http.StatusCreated)
 }
 

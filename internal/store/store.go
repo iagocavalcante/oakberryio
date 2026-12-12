@@ -100,10 +100,16 @@ func (s *Store) Close() error {
 // UpsertApp creates the app or replaces its stored config if it already
 // exists.
 func (s *Store) UpsertApp(name, configJSON string) error {
+	return s.UpsertAppWithOwner(name, configJSON, "")
+}
+
+// UpsertAppWithOwner records ownership before the first machine starts,
+// including when a failed build leaves an app row behind.
+func (s *Store) UpsertAppWithOwner(name, configJSON, owner string) error {
 	_, err := s.db.Exec(
-		`INSERT INTO apps(name, config) VALUES (?, ?)
-		 ON CONFLICT(name) DO UPDATE SET config = excluded.config`,
-		name, configJSON,
+		`INSERT INTO apps(name, config, owner) VALUES (?, ?, ?)
+		 ON CONFLICT(name) DO UPDATE SET config = excluded.config, owner = CASE WHEN apps.owner = '' THEN excluded.owner ELSE apps.owner END`,
+		name, configJSON, owner,
 	)
 	if err != nil {
 		return fmt.Errorf("upsert app %s: %w", name, err)
@@ -163,7 +169,7 @@ func (s *Store) AppOwner(name string) (string, error) {
 	err := s.db.QueryRow(`SELECT owner FROM apps WHERE name = ?`, name).Scan(&owner)
 	if err != nil {
 		if err == sql.ErrNoRows {
-			return "", fmt.Errorf("app owner for %s: not found", name)
+			return "", fmt.Errorf("app owner for %s: %w", name, ErrAppNotFound)
 		}
 		return "", fmt.Errorf("app owner for %s: %w", name, err)
 	}
