@@ -74,6 +74,7 @@ func fakeSpec(t *testing.T, guest string) Spec {
 	}
 	t.Setenv("PATH", dir)
 	t.Setenv("OAK_TEST_GUEST", guest)
+	t.Setenv("GORACE", "atexit_sleep_ms=0") // or a -race child takes 1s to exit
 
 	spec := testSpec()
 	spec.Kernel, spec.RootFS, spec.Volumes = filepath.Join(dir, "vmlinux"), filepath.Join(dir, "root.ext4"), nil
@@ -90,43 +91,74 @@ func fakeSpec(t *testing.T, guest string) Spec {
 // nil, and drops the deploy when it doesn't. So nil must mean "the process
 // is gone", no more and no less.
 func TestStop(t *testing.T) {
-	defer func(d time.Duration) { stopGrace = d }(stopGrace)
-	stopGrace = 100 * time.Millisecond
-
-	for guest, want := range map[string]error{
-		"obedient": nil,
-		"deaf":     nil,                      // ignores Ctrl-Alt-Del, so it is killed: "signal: terminated"
-		"hung":     context.DeadlineExceeded, // survives the signal too, and still owns its disks
+	for _, tt := range []struct {
+		guest          string
+		grace, timeout time.Duration
+		stop           error  // what Stop returns
+		exit           string // how the VMM ended
+	}{
+		{"obedient", time.Minute, time.Minute, nil, "<nil>"},
+		// Ignores Ctrl-Alt-Del, so it is cut off.
+		{"deaf", 100 * time.Millisecond, time.Minute, nil, "signal: terminated"},
+		// Survives that too, and still owns its disks.
+		{"hung", 100 * time.Millisecond, time.Second, context.DeadlineExceeded, "signal: killed"},
 	} {
-		t.Run(guest, func(t *testing.T) {
-			m, err := startMachine(context.Background(), fakeSpec(t, guest), mmds.Guest{}, nil)
+		t.Run(tt.guest, func(t *testing.T) {
+			m, err := startMachine(t.Context(), fakeSpec(t, tt.guest), mmds.Guest{}, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			m.grace = tt.grace
+			ctx, cancel := context.WithTimeout(t.Context(), tt.timeout)
 			defer cancel()
-			if err := m.Stop(ctx); !errors.Is(err, want) {
-				t.Errorf("Stop = %v, want %v", err, want)
+			if err := m.Stop(ctx); !errors.Is(err, tt.stop) {
+				t.Errorf("Stop = %v, want %v", err, tt.stop)
 			}
 			running := syscall.Kill(m.PID(), 0) == nil
-			if running != (want != nil) {
+			if running != (tt.stop != nil) {
 				t.Errorf("after Stop, VMM running = %v", running)
 			}
 			if running {
 				_ = syscall.Kill(m.PID(), syscall.SIGKILL)
-				_ = m.Wait(context.Background())
+			}
+			if exit := fmt.Sprint(m.Wait(t.Context())); !strings.Contains(exit, tt.exit) {
+				t.Errorf("VMM ended with %s, want %s", exit, tt.exit)
 			}
 		})
 	}
 }
 
+// A VMM can crash before anyone asks it to stop, and a daemon shutting down
+// can ask after its deadline has passed. Gone is gone either way.
+func TestStopAfterExit(t *testing.T) {
+	m, err := startMachine(t.Context(), fakeSpec(t, "deaf"), mmds.Guest{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Kill(m.PID(), syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	if exit := fmt.Sprint(m.Wait(t.Context())); !strings.Contains(exit, "signal: killed") {
+		t.Errorf("VMM ended with %s, want signal: killed", exit)
+	}
+	expired, cancel := context.WithCancel(t.Context())
+	cancel()
+	for range 30 { // select picks at random when both of its channels are ready
+		if err := m.Stop(expired); err != nil {
+			t.Fatalf("Stop = %v for a VMM that is gone", err)
+		}
+	}
+}
+
 // A tap that outlives its machine keeps the machine from ever booting again
 // under the same ID, which is how Reconcile brings every app back. Creating
-// network devices takes root: sudo go test ./internal/vm
+// network devices takes root, so CI runs this one on its own, with sudo.
 func TestTapGoesWithTheMachine(t *testing.T) {
 	bridge := &netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: "oak-test-br"}}
-	if err := netlink.LinkAdd(bridge); err != nil {
-		t.Skipf("cannot create network devices: %v", err)
+	if err := netlink.LinkAdd(bridge); errors.Is(err, syscall.EPERM) {
+		t.Skip("creating network devices takes root")
+	} else if err != nil {
+		t.Fatal(err)
 	}
 	defer func() { _ = netlink.LinkDel(bridge) }()
 	spec := fakeSpec(t, "deaf")
@@ -135,14 +167,14 @@ func TestTapGoesWithTheMachine(t *testing.T) {
 	if _, err := createTap(spec.Tap, spec.Bridge); err != nil { // left by a daemon that was killed
 		t.Fatal(err)
 	}
-	m, err := Start(context.Background(), spec, mmds.Guest{})
+	m, err := Start(t.Context(), spec, mmds.Guest{})
 	if err != nil {
 		t.Fatalf("start over a leftover tap: %v", err)
 	}
 	if err := syscall.Kill(m.PID(), syscall.SIGKILL); err != nil { // dies without anyone calling Stop
 		t.Fatal(err)
 	}
-	_ = m.Wait(context.Background())
+	_ = m.Wait(t.Context())
 	if _, err := netlink.LinkByName(spec.Tap); err == nil {
 		t.Error("the tap outlived its machine")
 	}

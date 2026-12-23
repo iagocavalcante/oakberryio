@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"time"
 
@@ -28,7 +29,8 @@ type Machine struct {
 	// right when callers most need it -- e.g. the daemon's watchMachine
 	// goroutine compares PID() against the store's row *after* Wait
 	// returns, precisely when the SDK's own PID() has gone stale.
-	pid int
+	pid   int
+	grace time.Duration // how long Stop gives the guest to power itself off
 }
 
 // Start creates spec.Tap on spec.Bridge, boots a Firecracker microVM per
@@ -154,11 +156,13 @@ func startMachine(ctx context.Context, spec Spec, meta mmds.Guest, tap netlink.L
 	// the SDK on demand.
 	pid, _ := fcMachine.PID()
 
-	m := &Machine{fc: fcMachine, done: make(chan struct{}), pid: pid}
+	m := &Machine{fc: fcMachine, done: make(chan struct{}), pid: pid, grace: 10 * time.Second}
 	go func() {
 		m.err = fcMachine.Wait(context.Background())
 		if tap != nil {
-			_ = netlink.LinkDel(tap)
+			if err := netlink.LinkDel(tap); err != nil {
+				log.Printf("oakd: delete tap %s: %v", tap.Attrs().Name, err)
+			}
 		}
 		_ = logFile.Close()
 		close(m.done)
@@ -174,12 +178,9 @@ func (m *Machine) PID() int {
 	return m.pid
 }
 
-// stopGrace is how long a guest gets to power itself off.
-var stopGrace = 10 * time.Second
-
 // Stop asks the guest to shut down cleanly (Ctrl-Alt-Del, which the kernel
 // arg reboot=k turns into a reboot that oak-init intercepts as a poweroff),
-// then force-kills the VMM if it hasn't exited within stopGrace. It returns
+// then force-kills the VMM if it hasn't exited within m.grace. It returns
 // nil once the VMM is gone, however it went, and only then: the deployer
 // takes nil as leave to boot the next machine on the same disks. Its exit
 // status is not a failure to stop, since a VMM cut off by StopVMM always
@@ -187,7 +188,7 @@ var stopGrace = 10 * time.Second
 func (m *Machine) Stop(ctx context.Context) error {
 	_ = m.fc.Shutdown(ctx)
 
-	graceCtx, cancel := context.WithTimeout(ctx, stopGrace)
+	graceCtx, cancel := context.WithTimeout(ctx, m.grace)
 	defer cancel()
 	if m.exited(graceCtx) {
 		return nil
@@ -201,11 +202,17 @@ func (m *Machine) Stop(ctx context.Context) error {
 	return nil
 }
 
+// exited waits for the VMM to go until ctx ends. A VMM that is already gone
+// counts as gone even then: select alone would pick either answer.
 func (m *Machine) exited(ctx context.Context) bool {
 	select {
 	case <-m.done:
-		return true
 	case <-ctx.Done():
+	}
+	select {
+	case <-m.done:
+		return true
+	default:
 		return false
 	}
 }
