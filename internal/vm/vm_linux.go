@@ -64,10 +64,11 @@ func createTap(name, bridge string) (netlink.Link, error) {
 	attrs := netlink.NewLinkAttrs()
 	attrs.Name = name
 	tap := &netlink.Tuntap{LinkAttrs: attrs, Mode: netlink.TUNTAP_MODE_TAP}
-	// A daemon that died before releasing this tap left it behind. The name
-	// comes from the machine ID, so whatever was using it is gone as well.
-	// Look for it up front: LinkAdd's failure on an existing tap is EBUSY
-	// (it asks for an exclusive one), flattened into plain text by netlink.
+	// A daemon that died before releasing this tap left it behind. Nothing
+	// is using it: the name comes from the machine ID, and systemd takes the
+	// daemon's VMMs down along with it. Look for the tap up front: LinkAdd's
+	// failure on an existing one is EBUSY (it asks for exclusive use),
+	// flattened into plain text by netlink.
 	if stale, err := netlink.LinkByName(name); err == nil {
 		if err := netlink.LinkDel(stale); err != nil {
 			return nil, fmt.Errorf("delete leftover: %w", err)

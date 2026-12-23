@@ -34,10 +34,12 @@ jobs:
       - name: Run unit and integration tests with the race detector
         run: make test-race
 
+      # The grep fails the step when the test did not run: a skip exits 0 too.
       - name: Run the test that creates network devices, which takes root
         run: |
           go test -race -c -o "$RUNNER_TEMP/vm.test" ./internal/vm
-          sudo "$RUNNER_TEMP/vm.test" -test.v -test.run TapGoesWithTheMachine
+          sudo "$RUNNER_TEMP/vm.test" -test.v -test.run TapGoesWithTheMachine |
+            tee /dev/stderr | grep -e '--- PASS: TestTapGoesWithTheMachine'
 
       - name: Build Linux release targets
         run: make check-linux
