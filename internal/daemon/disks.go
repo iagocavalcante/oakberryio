@@ -195,9 +195,9 @@ func (d *Deployer) abortBoot(ctx context.Context, id string, previous *store.Mac
 		err = d.Store.SetMachineState(id, "failed", 0)
 	}
 	if h := d.getHandle(id); h != nil {
-		// Stop can report the original crash when Wait has already
-		// confirmed the candidate's exit. Only recover a displaced writer
-		// after one of those two independent confirmations.
+		// Stop can fail although Wait has confirmed the candidate's exit.
+		// Only recover a displaced writer after one of those two
+		// independent confirmations.
 		if stopErr := h.Stop(ctx); stopErr != nil && !h.exited() {
 			go d.watchMachine(id, h)
 			return errors.Join(err, fmt.Errorf("stop candidate %s, recovery suspended: %w", id, stopErr))
