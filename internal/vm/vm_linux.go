@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"syscall"
 	"time"
 
 	firecracker "github.com/firecracker-microvm/firecracker-go-sdk"
@@ -16,12 +15,13 @@ import (
 	"github.com/iagocavalcante/oakberryio/internal/mmds"
 )
 
-// Machine is a running Firecracker microVM plus the host-side resources
-// (tap device, serial console log file) that must be torn down with it.
+// Machine is a running Firecracker microVM. Its host-side resources (tap
+// device, serial console log file) are released when the VMM exits, whether
+// it was stopped or died on its own.
 type Machine struct {
-	fc      *firecracker.Machine
-	tap     netlink.Link
-	logFile *os.File
+	fc   *firecracker.Machine
+	done chan struct{} // closed once the VMM is gone and its resources are released
+	err  error         // how the VMM exited; published by closing done
 	// pid is cached at boot time. firecracker-go-sdk's own Machine.PID
 	// returns an error once its exit channel is closed (i.e. after the
 	// process has exited), which would make PID() below start returning 0
@@ -62,19 +62,17 @@ func createTap(name, bridge string) (netlink.Link, error) {
 	attrs := netlink.NewLinkAttrs()
 	attrs.Name = name
 	tap := &netlink.Tuntap{LinkAttrs: attrs, Mode: netlink.TUNTAP_MODE_TAP}
+	// A daemon that died before releasing this tap left it behind. The name
+	// comes from the machine ID, so whatever was using it is gone as well.
+	// Look for it up front: LinkAdd's failure on an existing tap is EBUSY
+	// (it asks for an exclusive one), flattened into plain text by netlink.
+	if stale, err := netlink.LinkByName(name); err == nil {
+		if err := netlink.LinkDel(stale); err != nil {
+			return nil, fmt.Errorf("delete leftover: %w", err)
+		}
+	}
 	if err := netlink.LinkAdd(tap); err != nil {
-		if !errors.Is(err, syscall.EEXIST) {
-			return nil, fmt.Errorf("link add: %w", err)
-		}
-		// A tap with this name was left behind, most likely by an unclean
-		// daemon restart before the previous Machine's Stop/release ran.
-		// Delete it and retry once rather than failing the whole deploy.
-		if existing, lookupErr := netlink.LinkByName(name); lookupErr == nil {
-			_ = netlink.LinkDel(existing)
-		}
-		if err := netlink.LinkAdd(tap); err != nil {
-			return nil, fmt.Errorf("link add (retry after delete): %w", err)
-		}
+		return nil, fmt.Errorf("link add: %w", err)
 	}
 
 	br, err := netlink.LinkByName(bridge)
@@ -156,7 +154,16 @@ func startMachine(ctx context.Context, spec Spec, meta mmds.Guest, tap netlink.L
 	// the SDK on demand.
 	pid, _ := fcMachine.PID()
 
-	return &Machine{fc: fcMachine, tap: tap, logFile: logFile, pid: pid}, nil
+	m := &Machine{fc: fcMachine, done: make(chan struct{}), pid: pid}
+	go func() {
+		m.err = fcMachine.Wait(context.Background())
+		if tap != nil {
+			_ = netlink.LinkDel(tap)
+		}
+		_ = logFile.Close()
+		close(m.done)
+	}()
+	return m, nil
 }
 
 // PID returns the Firecracker VMM process's host PID, or 0 if unavailable.
@@ -167,36 +174,48 @@ func (m *Machine) PID() int {
 	return m.pid
 }
 
+// stopGrace is how long a guest gets to power itself off.
+var stopGrace = 10 * time.Second
+
 // Stop asks the guest to shut down cleanly (Ctrl-Alt-Del, which the kernel
 // arg reboot=k turns into a reboot that oak-init intercepts as a poweroff),
-// then force-kills the VMM if it hasn't exited within 10s. The tap device
-// and log file are always released, however the VM stopped.
+// then force-kills the VMM if it hasn't exited within stopGrace. It returns
+// nil once the VMM is gone, however it went, and only then: the deployer
+// takes nil as leave to boot the next machine on the same disks. Its exit
+// status is not a failure to stop, since a VMM cut off by StopVMM always
+// ends with "signal: terminated".
 func (m *Machine) Stop(ctx context.Context) error {
-	defer m.release()
-
 	_ = m.fc.Shutdown(ctx)
 
-	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	graceCtx, cancel := context.WithTimeout(ctx, stopGrace)
 	defer cancel()
-	if err := m.fc.Wait(waitCtx); err != nil {
-		if stopErr := m.fc.StopVMM(); stopErr != nil {
-			return fmt.Errorf("force stop: %w", stopErr)
-		}
-		return m.fc.Wait(ctx)
+	if m.exited(graceCtx) {
+		return nil
+	}
+	if err := m.fc.StopVMM(); err != nil {
+		return fmt.Errorf("force stop: %w", err)
+	}
+	if !m.exited(ctx) {
+		return fmt.Errorf("force stop: %w", ctx.Err())
 	}
 	return nil
 }
 
-// Wait blocks until the VMM process exits.
-func (m *Machine) Wait(ctx context.Context) error {
-	return m.fc.Wait(ctx)
+func (m *Machine) exited(ctx context.Context) bool {
+	select {
+	case <-m.done:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
-func (m *Machine) release() {
-	if m.tap != nil {
-		_ = netlink.LinkDel(m.tap)
-	}
-	if m.logFile != nil {
-		_ = m.logFile.Close()
+// Wait blocks until the VMM process exits and its resources are released.
+func (m *Machine) Wait(ctx context.Context) error {
+	select {
+	case <-m.done:
+		return m.err
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
