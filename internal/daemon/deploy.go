@@ -208,9 +208,7 @@ func (d *Deployer) deploy(ctx context.Context, cfg *appconfig.Config, image, own
 	}
 
 	emit("building rootfs...\n")
-	// ponytail: old rootfs images under <DataDir>/images/<app>/ from previous
-	// releases are never pruned; add a retention sweep (keep last N) if disk
-	// usage becomes a problem.
+	// The optional oak-retention timer checks this path before pruning old releases.
 	rootfsPath := filepath.Join(d.DataDir, "images", cfg.App, fmt.Sprintf("%d.ext4", time.Now().UnixNano()))
 	if err := os.MkdirAll(filepath.Dir(rootfsPath), 0755); err != nil {
 		return "", fmt.Errorf("mkdir %s: %w", filepath.Dir(rootfsPath), err)

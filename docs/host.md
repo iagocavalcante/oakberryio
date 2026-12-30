@@ -201,6 +201,34 @@ CLI checks the same machine through the authenticated status endpoint for
 up to 90 seconds. If the outcome is uncertain, check `oak status <app>`
 and the logs before retrying. Repeating a deploy can repeat its migrations.
 
+### Release retention
+
+On Ubuntu hosts using `/var/lib/oak`, the optional `oak-retention.timer`
+runs at 05:15 UTC daily and catches up after downtime. Preview the plan
+before enabling it. A manual install on an existing host needs only these
+files and can leave oakd running.
+
+```sh
+sudo install -m755 scripts/retention.py /usr/local/bin/oak-retention
+sudo install -m644 deploy/oak-retention.{service,timer} /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo oak-retention
+sudo systemctl enable --now oak-retention.timer
+```
+
+The timer keeps the active release, its immediate predecessor, later
+attempts and all releases created or modified in the last seven days.
+It skips apps without an active release, open images, volumes and releases
+referenced by any machine. The predecessor may be a failed attempt.
+Back up any data needed from older writable root disks before pruning.
+
+Use `sudo systemctl start oak-retention.service` to run it now and
+`journalctl -u oak-retention.service` to inspect the result. The job
+removes superseded release rows from SQLite before unlinking their
+corresponding local disks. Registry images, Docker, volumes and backups
+are outside its scope. Disable it with
+`sudo systemctl disable --now oak-retention.timer`.
+
 ### First upgrade from a database without active releases
 
 Before upgrading, preserve a consistent SQLite backup and check stored

@@ -24,8 +24,10 @@ autoinstall:
     - curtin in-target -- install -m755 /opt/oak/bin/oakd /usr/local/bin/oakd
     - curtin in-target -- install -m755 /opt/oak/bin/oak-init /usr/local/bin/oak-init
     - curtin in-target -- install -m755 /opt/oak/backup.sh /usr/local/bin/oak-backup.sh
+    - curtin in-target -- install -m755 /opt/oak/retention.py /usr/local/bin/oak-retention
     - curtin in-target -- install -m644 /opt/oak/oakd.service /etc/systemd/system/oakd.service
     - curtin in-target -- install -m644 /opt/oak/oak-backup.service /opt/oak/oak-backup.timer /etc/systemd/system/
+    - curtin in-target -- install -m644 /opt/oak/oak-retention.service /opt/oak/oak-retention.timer /etc/systemd/system/
     - curtin in-target -- install -m644 /opt/oak/oak-firstboot.service /etc/systemd/system/oak-firstboot.service
     - curtin in-target -- install -m644 /opt/oak/oak-docker-forward.service /etc/systemd/system/oak-docker-forward.service
     - mkdir -p /target/etc/oak

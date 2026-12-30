@@ -16,12 +16,13 @@ build:
 install: build
 	@test -n "$(BOX)" || { echo "usage: make install BOX=user@host" >&2; exit 1; }
 	ssh "$(BOX)" 'mkdir -p /tmp/oak-deploy'
-	scp bin/oakd bin/oak-init scripts/backup.sh "$(BOX):/tmp/"
+	scp bin/oakd bin/oak-init scripts/backup.sh scripts/retention.py "$(BOX):/tmp/"
 	scp deploy/* "$(BOX):/tmp/oak-deploy/"
 	ssh "$(BOX)" '\
 		sudo install -m755 /tmp/oakd /usr/local/bin/oakd && \
 		sudo install -m755 /tmp/oak-init /usr/local/bin/oak-init && \
 		sudo install -m755 /tmp/backup.sh /usr/local/bin/oak-backup.sh && \
+		sudo install -m755 /tmp/retention.py /usr/local/bin/oak-retention && \
 		sudo install -m644 /tmp/oak-deploy/*.service /tmp/oak-deploy/*.timer /etc/systemd/system/ && \
 		sudo systemctl daemon-reload && \
 		sudo systemctl restart oakd && \
@@ -32,6 +33,7 @@ test:
 	go test ./...
 
 check:
+	python3 -B -m unittest discover -s scripts -p 'test_*.py'
 	@files=$$(gofmt -l .) || exit 1; if test -n "$$files"; then echo "$$files"; exit 1; fi
 	go mod tidy -diff
 	go mod verify
