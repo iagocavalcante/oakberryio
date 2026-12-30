@@ -61,9 +61,12 @@ archives:
       # box.sh (served at oakberryio.<domain>/box.sh) installs from these:
       - scripts/host-setup.sh
       - scripts/backup.sh
+      - scripts/retention.py
       - deploy/oakd.service
       - deploy/oak-backup.service
       - deploy/oak-backup.timer
+      - deploy/oak-retention.service
+      - deploy/oak-retention.timer
       - deploy/oak-docker-forward.service
 
 checksum:

@@ -97,6 +97,10 @@ install -m755 "${tmp}/scripts/backup.sh"     /usr/local/bin/oak-backup.sh
 install -m644 "${tmp}/deploy/oakd.service"                /etc/systemd/system/oakd.service
 install -m644 "${tmp}/deploy/oak-backup.service"          /etc/systemd/system/oak-backup.service
 install -m644 "${tmp}/deploy/oak-backup.timer"            /etc/systemd/system/oak-backup.timer
+if [ -f "${tmp}/scripts/retention.py" ]; then
+  install -m755 "${tmp}/scripts/retention.py" /usr/local/bin/oak-retention
+  install -m644 "${tmp}/deploy/oak-retention.service" "${tmp}/deploy/oak-retention.timer" /etc/systemd/system/
+fi
 install -m644 "${tmp}/deploy/oak-docker-forward.service"  /etc/systemd/system/oak-docker-forward.service
 install -m644 "${tmp}/deploy/oak-cloudflared@.service"    /etc/systemd/system/oak-cloudflared@.service
 

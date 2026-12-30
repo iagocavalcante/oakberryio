@@ -1,0 +1,16 @@
+[Unit]
+Description=Prune superseded Oak release images
+After=oakd.service
+ConditionPathExists=/var/lib/oak/oak.db
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/oak-retention --apply
+Nice=15
+IOSchedulingClass=idle
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/oak
+ReadOnlyPaths=-/var/lib/oak/volumes -/var/lib/oak/registry -/var/lib/oak/backups
