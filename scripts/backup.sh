@@ -21,6 +21,7 @@ rsync -a --sparse "${DATA_DIR}/volumes/" "${dest}/volumes/"
 # oak.db open (unlike a plain file copy).
 sqlite3 "${DATA_DIR}/oak.db" ".backup '${dest}/oak.db'"
 
-find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -mtime "+${RETAIN_DAYS}" -exec rm -rf {} +
+# The HDD also holds media and backups managed by other services.
+find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]' -mtime "+${RETAIN_DAYS}" -exec rm -rf {} +
 
 echo "backup complete: ${dest}"
